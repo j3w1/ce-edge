@@ -1,0 +1,8 @@
+[Unit]
+Description=Private TLS listener for Tailscale TCP forwarding
+
+[Socket]
+ListenStream=127.0.0.1:443
+
+[Install]
+WantedBy=sockets.target

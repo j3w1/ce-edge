@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover interrupted gateway changes and remove expired previews
+After=nginx.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ce-edge/expire.py

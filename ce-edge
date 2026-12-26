@@ -1,0 +1,59 @@
+#!/usr/bin/python3 -I
+"""Send one request using a locally pinned SSH destination."""
+import argparse
+import json
+import subprocess
+import sys
+
+OPS = {
+    'preview open': 'route.preview.set', 'preview close': 'route.preview.close',
+    'site add': 'route.site.set', 'name add': 'route.private.set',
+    'list': 'route.list', 'health': 'edge.health', 'remove': 'route.remove',
+    'undo': 'route.undo', 'certificate': 'cert.sign',
+}
+
+
+def request(argv):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=sorted({key.split()[0] for key in OPS}))
+    parser.add_argument('words', nargs='*')
+    parser.add_argument('--to')
+    parser.add_argument('--hours', type=int)
+    parser.add_argument('--health-path')
+    parser.add_argument('--check', action='store_true')
+    parser.add_argument('--json', action='store_true', help='JSON is also the default output')
+    args = parser.parse_args(argv)
+    words = [args.action, *args.words]
+    params = {}
+    if args.action != 'list' and (args.action != 'health' or args.words):
+        if not args.words:
+            parser.error('expected name')
+        params['hostname'] = words.pop()
+    key = ' '.join(words)
+    if key not in OPS or (args.to is not None) != key.endswith((' open', ' add')):
+        parser.error('check command and destination')
+    if args.to:
+        params['target'] = args.to
+    if key == 'preview open':
+        params['ttl_hours'] = args.hours if args.hours is not None else 24
+        if args.health_path is not None:
+            params['health_path'] = args.health_path
+    elif args.hours is not None or args.health_path is not None:
+        parser.error('--hours and --health-path apply only to previews')
+    if key == 'certificate':
+        params['csr'] = sys.stdin.read(8193)
+    return dict(api_version='ce-edge/v1', op=OPS[key], params=params, check=args.check)
+
+
+if __name__ == '__main__':
+    data = json.dumps(request(sys.argv[1:])).encode()
+    reply = subprocess.run(['/usr/bin/ssh', '-F', '/etc/ce-edge/client.conf', '-T',
+                            '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oIdentitiesOnly=yes',
+                            '-oIdentityAgent=none', '-oForwardAgent=no', '-oForwardX11=no',
+                            '-oClearAllForwardings=yes', '-oControlPath=none', 'gateway'],
+                           input=data, stdout=subprocess.PIPE, check=True, timeout=7300)
+    result = json.loads(reply.stdout)
+    if result.get('api_version') != 'ce-edge/v1' or type(result.get('ok')) is not bool:
+        sys.exit('invalid reply')
+    print(json.dumps(result))
+    sys.exit(0 if result['ok'] else 1)

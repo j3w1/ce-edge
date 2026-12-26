@@ -1,0 +1,10 @@
+[Unit]
+Description=Private TLS gateway
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ce-edge/door.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_NETLINK AF_UNIX
