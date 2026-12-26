@@ -26,8 +26,9 @@ case "$*" in
     if [[ "$SCENARIO" == collision ]]; then exit 1; fi ;;
   'release create '*) touch draft ;;
   *'--paginate'*) echo 27 ;;
-  *'/git/ref/tags/'*) echo "$SHA" ;;
-  'api -X PATCH '*) rm -f draft ;;
+  *'/git/ref/tags/'*)
+    if [[ "$SCENARIO" == moved && -e promoted ]]; then echo moved; else echo "$SHA"; fi ;;
+  'api -X PATCH '*) rm -f draft; touch promoted ;;
   *'/releases/latest --jq .id') echo 27 ;;
   *'/releases/latest')
     if [[ "$SCENARIO" == swapped ]]; then DIGEST=changed; fi
@@ -71,7 +72,7 @@ class ReleaseWorkflows(unittest.TestCase):
             env = dict(PATH=folder + ':/usr/bin:/bin', GH_REPO='example/gateway',
                        TAG='v0.1.1', SHA='a' * 40, DIGEST='b' * 64, FILE='ce-edge-0.1.1.tar.gz',
                        ID='27', COMMIT='a' * 40, SCENARIO=scenario)
-            expected = [env['TAG'], False, True, [[42, env['FILE'], 'sha256:' + env['DIGEST']]]]
+            expected = [env['TAG'], [[42, env['FILE'], 'sha256:' + env['DIGEST']]]]
             raw = json.dumps(expected, separators=(',', ':')) + '\n'
             env['SNAPSHOT'] = hashlib.sha256(raw.encode()).hexdigest() + '  -'
             proc = subprocess.run(['bash', '-eo', 'pipefail', '-c', script],
@@ -88,6 +89,12 @@ class ReleaseWorkflows(unittest.TestCase):
         proc, calls = self.run_publication(SHIP, 'swapped')
         self.assertIn('PATCH', calls)
         self.assertIn('releases/latest', calls)
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_ship_rechecks_the_tag_after_promotion(self):
+        proc, calls = self.run_publication(SHIP, 'moved')
+        self.assertIn('PATCH', calls)
+        self.assertEqual(calls.count('/git/ref/tags/'), 2)
         self.assertNotEqual(proc.returncode, 0)
 
     def test_create_only_and_digest_readback(self):

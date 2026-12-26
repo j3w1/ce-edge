@@ -42,7 +42,7 @@ jobs:
           test "$(tar xOf "$file" "ce-edge-${TAG#v}/VERSION")" = "${TAG#v}"
           test "$(jq -r '.assets[0].digest' release.json)" = "sha256:$(sha256sum "$file" | cut -d' ' -f1)"
           echo "id=$(jq .id release.json)" >> "$GITHUB_OUTPUT"
-          echo "snapshot=$(jq -c '[.tag_name,.draft,.prerelease,[.assets[]|[.id,.name,.digest]]]' release.json | sha256sum)" >> "$GITHUB_OUTPUT"
+          echo "snapshot=$(jq -c '[.tag_name,[.assets[]|[.id,.name,.digest]]]' release.json | sha256sum)" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
   publish:
     needs: verify
@@ -62,7 +62,12 @@ jobs:
             all(.[][] | select(.draft == false and .prerelease == false);
                 (.tag_name | test("^v0\\.1\\.[0-9]+$")) and
                 ((.tag_name[5:] | tonumber) < (env.TAG[5:] | tonumber)))'
-          test "$(gh api "$base/releases/$ID" | jq -c '[.tag_name,.draft,.prerelease,[.assets[]|[.id,.name,.digest]]]' | sha256sum)" = "$SNAPSHOT"
-          test "$(gh api "$base/git/ref/tags/$TAG" --jq .object.sha)" = "$COMMIT"
+          check() {
+            gh api "$base/releases/$1" > release.json
+            jq -e --argjson pre "$2" '(.id | tostring) == env.ID and .draft == false and .prerelease == $pre' release.json
+            test "$(jq -c '[.tag_name,[.assets[]|[.id,.name,.digest]]]' release.json | sha256sum)" = "$SNAPSHOT"
+            test "$(gh api "$base/git/ref/tags/$TAG" --jq .object.sha)" = "$COMMIT"
+          }
+          check "$ID" true
           gh api -X PATCH "$base/releases/$ID" -F prerelease=false -f make_latest=true
-          test "$(gh api "$base/releases/latest" --jq .id)" = "$ID"
+          check latest false

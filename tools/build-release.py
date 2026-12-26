@@ -89,7 +89,7 @@ def versions(tags, releases):
 
 def select():
     def rows(endpoint, key=None):
-        pages = json.loads(output('gh', 'api', '--paginate', '--slurp', 'repos/{repo}/' + endpoint))
+        pages = json.loads(output('gh', 'api', '--paginate', '--slurp', 'repos/{owner}/{repo}/' + endpoint))
         return [item for page in pages for item in (page[key] if key else page)]
 
     def jobs(number):
