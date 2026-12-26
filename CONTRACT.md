@@ -50,7 +50,7 @@ On apply, `changed` is the hostname, `after` is the exact saved entry or null fo
 
 The gateway checks the current public binding or absence locally, saves the old registry and files, writes the projections, validates and reloads nginx and tests the public change on its own HTTPS listener. It verifies the certificate for the real name, the health response and the route digest. Removal requires an explicit TLS unknown-name alert. Failure triggers restoration and local confirmation of the old public binding or absence.
 
-After a confirmed set, the reference client opens the real HTTPS hostname at `after.health_path`. It requires a trusted certificate, a 2xx response and, for public routes, the matching `X-Gateway-Route` digest. The digest is lowercase SHA-256 hex of the route encoded as compact JSON with sorted keys and a final newline.
+After a confirmed set, the reference client opens the real HTTPS hostname at `after.health_path`. For private routes it checks that the connected peer is in a Tailscale address range before sending HTTP. It requires a trusted certificate, a 2xx response and, for public routes, the matching `X-Gateway-Route` digest. The digest is lowercase SHA-256 hex of the route encoded as compact JSON with sorted keys and a final newline.
 
 If that check fails, the client reads `route.list`. Only an exact match with `after`, including expiry, allows one `route.undo` attempt. Serialize writers for each name because the list and undo are separate requests. Site undo still needs its own approval. The client exits nonzero with `ok: false`, `error: "real address check failed"` and `undo` holding the undo reply or null if skipped. An unknown outcome requires reconciliation. No automatic undo follows a check, removal, undo, refusal or unclear set result.
 
@@ -98,7 +98,7 @@ Send `hostname` and `target` as an exact granted IPv4:port string, port 1–6553
 
 ### route.private.set
 
-Send `hostname` and `target` as the single granted Unix socket path. It must match `/run/(?:[a-zA-Z0-9_-]+/)+[a-zA-Z0-9_-]+\.sock` in full and be shorter than 108 characters. The gateway writes a private listener entry only. The example shows a check.
+Send `hostname` and `target` as the single granted Unix socket path. It must match `/run/(?:[a-zA-Z0-9_-]+/)+[a-zA-Z0-9_-]+\.sock` in full and be shorter than 108 characters. The gateway writes a private listener entry only. A conflicting name in another listener file blocks both set and restoration with `door drift`. The example shows a check.
 
 ```jsonl
 {"api_version":"ce-edge/v1","op":"route.private.set","check":true,"params":{"hostname":"chat.example.com","target":"/run/chat/web.sock"}}

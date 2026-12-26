@@ -285,6 +285,18 @@ class Client(unittest.TestCase):
         self.assertFalse(self.effects.mock_calls)
 
     @patch('http.client.HTTPSConnection')
+    def test_partial_replies_do_not_confirm_set_or_undo(self, https):
+        result = self.publish()
+        for missing in ['expires_at', 'visibility']:
+            row = dict(result['after'])
+            del row[missing]
+            with self.subTest(missing=missing), self.assertRaises(KeyError):
+                self.run_client(self.preview, self.success(dict(result, after=row)))
+        https.assert_not_called()
+        partial = self.run_client(['undo', fixture.WEB], self.success(dict(changed=fixture.WEB)))
+        self.assertFalse(partial['ok'])
+
+    @patch('http.client.HTTPSConnection')
     def test_real_health_path_and_public_digest(self, https):
         from gateway import digest
         result = self.publish()

@@ -120,14 +120,10 @@ def health_path(value):
 def lookup(policy, name):
     """An exact entry, even if disabled, always shadows its parent zone."""
     label, _, parent = hostname(name).partition('.')
-    if name in policy:
-        return policy[name]
-    if '*.' + name in policy:
-        return None
+    if name in policy or '*.' + name in policy:
+        return policy.get(name)
     zone = policy.get('*.' + parent)
-    if zone and '.' in parent and label not in zone.get('reserved', []):
-        return zone
-    return None
+    return zone if zone and '.' in parent and label not in zone.get('reserved', []) else None
 
 
 def validate_grants(grants):
@@ -163,15 +159,14 @@ def validate_grants(grants):
         health_path(grant['health_path'])
         if kind == 'private':
             require(len(grant['targets']) == 1, 'one fixed socket per private name')
+            socket_path(grant['targets'][0])
+            continue
         for target in grant['targets']:
-            if kind == 'private':
-                socket_path(target)
-            else:
-                addr, _, port = target.partition(':')
-                ipaddress.IPv4Address(addr)
-                require(re.fullmatch('[1-9][0-9]{0,4}', port) and int(port) <= 65535)
-                if kind == 'preview':
-                    require(20000 <= int(port) <= 20999)
+            addr, _, port = target.partition(':')
+            ipaddress.IPv4Address(addr)
+            require(re.fullmatch('[1-9][0-9]{0,4}', port) and int(port) <= 65535)
+            if kind == 'preview':
+                require(20000 <= int(port) <= 20999)
     return grants
 
 
@@ -264,8 +259,7 @@ class Gateway:
                  doors=CONFIG / 'door.d', certs=CONFIG / 'certs'):
         self.registry = state / 'routes.json'
         self.conf = conf / '70-gateway.conf'
-        self.pending = state / 'rollback.json'
-        self.permit = state / 'approved.json'
+        self.pending, self.permit = state / 'rollback.json', state / 'approved.json'
         self.grants = validate_grants(grants)
         self.effects, self.clock = effects, clock
         self.doors, self.certs = doors, certs
@@ -288,8 +282,7 @@ class Gateway:
         return doc
 
     def projection(self, name, row):
-        if row is not None:
-            return encode(dict(name=name, certificate=row['certificate'], socket=row['target']))
+        return row and encode(dict(name=name, certificate=row['certificate'], socket=row['target']))
 
     def door_path(self, name):
         return self.doors / ('gateway-' + digest(name) + '.json')
@@ -332,8 +325,7 @@ class Gateway:
                 self.effects.probe(old, new)
                 if new:
                     doc['previous'][name]['verified_at'] = int(self.clock())
-                    verified = encode(doc)
-                    require(len(verified) <= 2**20, 'route list full')
+                    require(len(verified := encode(doc)) <= 2**20, 'route list full')
                     atomic(self.registry, verified)
             atomic(self.pending, None)
         except BaseException:
@@ -390,18 +382,15 @@ class Gateway:
             return {'route': old, 'tested': tested}
         if op in KINDS:
             require(KINDS[op] == grant['kind'])
-            fields = {'hostname', 'target'}
+            preview = grant['kind'] == 'preview'
+            require(set(params) - ({'health_path', 'ttl_hours'} if preview else set()) == {'hostname', 'target'})
             expiry = None
-            if grant['kind'] == 'preview':
-                fields.add('ttl_hours')
-                if 'health_path' in params:
-                    fields.add('health_path')
-                    health_path(params['health_path'])
+            if preview:
                 ttl = params.get('ttl_hours')
                 require(type(ttl) is int and 1 <= ttl <= 168)
                 expiry = int(self.clock()) + ttl * 3600
-            require(set(params) == fields)
-            new = entry(name, grant, params['target'], expiry, params.get('health_path'))
+            path = health_path(params['health_path']) if 'health_path' in params else None
+            new = entry(name, grant, params['target'], expiry, path)
         else:
             require(set(params) == {'hostname'})
             if op == 'route.undo':
@@ -415,6 +404,9 @@ class Gateway:
         require(old != new, 'no change')
         if new:
             self.valid(name, new)
+            if new['kind'] == 'private':
+                require(all(read_json(read(p, 4096)).get('name') != name for p in self.doors.iterdir()
+                            if p.suffix == '.json' and p != self.door_path(name)), 'door drift')
             require(new['expires_at'] is None or new['expires_at'] > self.clock(), 'expired')
             require(not any(key != name and row['target'] == new['target']
                             for key, row in routes.items()), 'destination already in use')

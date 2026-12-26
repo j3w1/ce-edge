@@ -3,11 +3,13 @@
 import argparse
 import hashlib
 import http.client
+from ipaddress import ip_address, ip_network
 import json
 import subprocess
 import sys
 
 API = 'ce-edge/v1'
+TAILNET = (ip_network('100.64.0.0/10'), ip_network('fd7a:115c:a1e0::/48'))
 OPS = {
     'preview open': 'route.preview.set', 'preview close': 'route.preview.close',
     'site add': 'route.site.set', 'name add': 'route.private.set',
@@ -23,23 +25,21 @@ SSH = ['/usr/bin/ssh', '-F', '/etc/ce-edge/client.conf', '-T',
 def request(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument('words', nargs='+')
-    parser.add_argument('--to')
-    parser.add_argument('--hours', type=int)
+    parser.add_argument('--to', dest='target')
+    parser.add_argument('--hours', dest='ttl_hours', type=int)
     parser.add_argument('--health-path')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--json', action='store_true', help='JSON is also the default output')
     args = parser.parse_args(argv)
-    params = {} if args.words[0] == 'list' or args.words == ['health'] else {'hostname': args.words.pop()}
+    params = {k: v for k, v in vars(args).items() if k in ('target', 'ttl_hours', 'health_path') and v is not None}
+    if args.words[0] != 'list' and args.words != ['health']:
+        params['hostname'] = args.words.pop()
     key = ' '.join(args.words)
-    if key not in OPS or (args.to is not None) != key.endswith((' open', ' add')):
+    if key not in OPS or ('target' in params) != OPS[key].endswith('.set'):
         parser.error('check command and destination')
-    if args.to is not None:
-        params['target'] = args.to
     if key == 'preview open':
-        params['ttl_hours'] = args.hours if args.hours is not None else 24
-        if args.health_path is not None:
-            params['health_path'] = args.health_path
-    elif args.hours is not None or args.health_path is not None:
+        params.setdefault('ttl_hours', 24)
+    elif 'ttl_hours' in params or 'health_path' in params:
         parser.error('--hours and --health-path apply only to previews')
     if key == 'certificate':
         params['csr'] = sys.stdin.read(8193)
@@ -56,8 +56,11 @@ def send(payload):
                                stdout=subprocess.PIPE, check=True, timeout=7300)
         result = json.loads(reply.stdout, object_pairs_hook=unique)
         if result['api_version'] == API and type(result['ok']) is bool:
-            if result['ok'] and payload['op'] == 'route.undo' and result['result']['changed'] != payload['params']['hostname']:
-                raise ValueError
+            if result['ok'] and payload['op'] == 'route.undo' and not payload.get('check'):
+                undo = result['result']
+                if (undo['changed'] != payload['params']['hostname'] or undo['undo'] != 'route.undo'
+                        or undo['tested'] not in (['nginx'], ['nginx', 'gateway']) or 'after' not in undo):
+                    raise ValueError
             return result
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         pass
@@ -72,16 +75,22 @@ def run(argv, transport=send):
     params, kind = req['params'], req['op'].split('.')[1]
     name, target = params['hostname'], params['target']
     tested = ['nginx'] if kind == 'private' else ['nginx', 'gateway']
-    result = reply['result']
-    row = result['after']
+    result, row = reply['result'], reply['result']['after']
     if (result['changed'] != name or result['undo'] != 'route.undo' or result['tested'] != tested
             or row['hostname'] != name or row['id'] != name or row['kind'] != kind
             or not (row['target'] == target or kind == 'preview' and row['target'].split(':')[-1] == target)
+            or row['visibility'] != ('tailscale' if kind == 'private' else 'public')
+            or (type(row['expires_at']) is not int if kind == 'preview' else row['expires_at'] is not None)
             or not row['health_path'].startswith('/')
             or 'health_path' in params and row['health_path'] != params['health_path']):
         raise ValueError
     client = http.client.HTTPSConnection(name, timeout=5)
     try:
+        if kind == 'private':
+            client.connect()
+            peer = ip_address(client.sock.getpeername()[0])
+            if not any(peer in network for network in TAILNET):
+                raise OSError('not a private listener')
         client.request('GET', row['health_path'])
         response = client.getresponse()
         raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode() + b'\n'

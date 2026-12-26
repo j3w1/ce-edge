@@ -41,7 +41,8 @@ class Upstream(BaseHTTPRequestHandler):
     available = True
 
     def do_GET(self):
-        broken = self.server.server_port == 20001 and self.headers.get('X-Forwarded-Proto')
+        broken = (self.server.server_port == 20001 and self.headers.get('Host') == WEB
+                  and self.headers.get('X-Forwarded-Proto'))
         self.send_response(503 if broken or not self.available else 200)
         self.end_headers()
         self.wfile.write(b'upstream')
@@ -186,6 +187,8 @@ http {{
         self.addCleanup(run, *live.args, '-s', 'quit')
         targets = ['127.0.0.1:20000', '127.0.0.1:20001']
         grants = {WEB: dict(owner='team', kind='preview', targets=targets, health_path='/ready')}
+        grants['*.preview.example.com'] = dict(owner='team', kind='preview', host='127.0.0.1',
+                                              ports=[20001, 20001], reserved=[], certificate=WEB)
         now = int(time.time())
         edge = gateway.Gateway(self.root, conf, grants, live, clock=lambda: now, certs=self.root)
         edge.registry.write_bytes(b'{"schema":"ce-edge-routes/v1","routes":{},"previous":{}}\n')
@@ -255,6 +258,13 @@ http {{
                 if step == 'certificate':
                     self.assertEqual(str(failed.exception), 'gateway test failed')
                 restored()
+
+        # The zone's actual certificate pair is trusted but covers only WEB.
+        with self.assertRaisesRegex(gateway.Refused, 'gateway test failed'):
+            edge.request('team', dict(api_version=gateway.API, op='route.preview.set',
+                                      params=dict(hostname='new.preview.example.com', ttl_hours=1, target='20001')))
+        restored()
+        live.confirm('new.preview.example.com', False, None)
 
         # Seed the same one-step history that undo will leave behind.
         publish(targets[0], 2)
