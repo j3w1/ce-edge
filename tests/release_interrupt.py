@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 _, directory, mode, index, *args = sys.argv
-step = args.pop(0) if args and args[0] in ('install', 'try', 'switch-on') else 'switch-on'
+step = args.pop(0) if args and args[0] in ('install', 'try', 'switch-on', 'rpc') else 'switch-on'
 sys.path.insert(0, str(Path(directory) / 'scripts'))
 import release
 import gateway
@@ -80,4 +80,8 @@ def traced(args, **kwargs):
 
 
 subprocess.run = traced
-release.main(step)
+if step == 'rpc':
+    import rpc
+    rpc.main()
+else:
+    release.main(step)

@@ -301,6 +301,76 @@ def full_registry():
     print('Full registry update and repeat trial preserved routes, undo, deadlines and the 256-name limit')
 
 
+def refused(step, command, *args):
+    proc = subprocess.run([*PY, new / 'scripts' / (step + '.py'), *args], capture_output=True, text=True)
+    assert proc.returncode and KEEP in proc.stderr and command in proc.stderr, proc
+    guard()
+
+
+def last_gateway():
+    # A temporary write belongs to the installer, even across a reboot.
+    stage(new)
+    interrupt('switch-on', 'gateway write trial-rollback.json', 'stop')
+    LOCK.unlink()
+    Path('/run/active').unlink()
+    undo(new, 'uninstalled', empty)
+
+    install(new)
+    Path('/run/active').unlink()
+    request = dict(api_version='ce-edge/v1', op='route.preview.set',
+                   params=dict(hostname=KEEP, target='127.0.0.1:20001', ttl_hours=3))
+    stopped = subprocess.run([*PY, ROOT / 'release_interrupt.py', new, 'stop',
+                              'gateway write rollback.json', 'rpc', '--caller', 'team'],
+                             input=json.dumps(request), text=True)
+    assert stopped.returncode == 77
+    rollback = STATE / 'rollback.json'
+    saved = state(), rollback.read_bytes(), VERIFIED.read_bytes()
+    refused('undo', 'python3 -I expire.py')
+    assert (state(), rollback.read_bytes(), VERIFIED.read_bytes()) == saved
+    run(*PY, 'expire.py', cwd=new)
+    assert not rollback.exists()
+    undo(new, 'uninstalled', empty)
+    print('Undo recovered an interrupted test write and kept live recovery available without a timer')
+
+    install(new)
+    rpc(request['op'], **request['params'])
+    saved = state(), VERIFIED.read_bytes()
+    refused('undo', 'ce-edge list --json')
+    assert (state(), VERIFIED.read_bytes()) == saved and not PENDING.exists()
+    refused('try', 'ce-edge list --json', NAME, '127.0.0.1:20999')
+    assert (state(), VERIFIED.read_bytes()) == saved and PENDING.exists()
+    assert rpc('edge.health', hostname=KEEP)['tested'] is True
+    rpc('route.preview.close', hostname=KEEP)
+    remaining = empty | {str(ROUTES): (ROUTES.stat().st_mode, ROUTES.read_bytes())}
+    undo(new, 'uninstalled', remaining)
+    print('Explicit undo and failed repeat trial kept the last gateway until its live route was closed')
+
+
+def group_access():
+    import grp
+    wrapper = LIB / 'forced'
+    group = grp.getgrnam('nogroup').gr_gid
+    os.chown(wrapper, 0, group)
+    wrapper.chmod(0o750)
+
+    def probe():
+        assert wrapper.stat().st_gid == group
+        result = subprocess.run([wrapper, 'team'], cwd='/', user='nobody', group='nogroup', extra_groups=[],
+                                env={'SSH_ORIGINAL_COMMAND': 'id'}, capture_output=True)
+        assert result.returncode == 1 and json.loads(result.stdout)['error'] == 'forced command only'
+
+    probe()
+    saved = state()
+    stage(new)
+    script(new, 'switch-on', NAME, '127.0.0.1:20999', fail=True)
+    assert state() == saved and not PENDING.exists()
+    probe()
+    install(new)
+    undo(new, 'hand install', saved)
+    probe()
+    print('Group-only wrapper access survived failed activation and explicit undo')
+
+
 empty = state()
 assert not LIB.exists()
 mask = os.umask(0o077)
@@ -308,6 +378,7 @@ try:
     install(new)
 finally:
     os.umask(mask)
+assert LIB.stat().st_mode & 0o7777 == 0o755
 wrapper = subprocess.run([LIB / 'forced', 'team'], user='nobody', group='nogroup', extra_groups=[],
                          cwd='/', env={'SSH_ORIGINAL_COMMAND': 'id'}, capture_output=True)
 assert wrapper.returncode == 1 and json.loads(wrapper.stdout)['error'] == 'forced command only'
@@ -315,6 +386,7 @@ print('Unprivileged caller executed the restricted wrapper after installation un
 script(new, 'try', NAME, TARGET)
 undo(new, 'uninstalled', empty)
 print('Fresh installation, public test and undo passed')
+last_gateway()
 
 # Start from an unnumbered install, including an existing active preview.
 for name in ('gateway.py', 'rpc.py', 'certificates.py', 'health.py', 'expire.py', 'forced'):
@@ -324,6 +396,7 @@ for unit in (TIMER, SERVICE):
     shutil.copy(old / unit, UNITS / unit)
 LIB.chmod(0o751)
 ROUTES.write_text('{"schema":"ce-edge-routes/v1","routes":{},"previous":{}}\n')
+group_access()
 rpc('route.preview.set', hostname=KEEP, target='127.0.0.1:20001', ttl_hours=3)
 deadline = rpc('route.list')['routes'][0]['expires_at']
 original_routes = ROUTES.read_bytes()
