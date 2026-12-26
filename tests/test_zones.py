@@ -1,4 +1,4 @@
-"""A zone grant works without any per-preview record on either machine."""
+"""A zone grant works without any per-preview record."""
 import hashlib
 from pathlib import Path
 import runpy
@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, Mock, patch
 
 from gateway import API, Gateway, Refused, validate_grants
 from test_preview import EMPTY
-import observer
 import rpc
 
 ZONE = '*.preview.example.com'
@@ -240,29 +239,20 @@ class Policies(unittest.TestCase):
             with self.subTest(policy=invalid), self.assertRaises(ValueError):
                 validate_grants({ZONE: zone(**invalid)})
 
-    def test_observer_one_label_exact_override_and_confirmation(self):
-        for private, ip in [(False, '192.0.2.3'), (True, str(observer.TAILNET[0][7]))]:
-            policy = {ZONE: dict(private=private, addresses=[ip])}
-            query = dict(hostname=NAME, private=private, expected='digest', health_path='/live')
-            with patch('socket.create_connection') as connect, patch('http.client.HTTPResponse') as response:
-                connect.return_value.__enter__.return_value.getpeername.return_value = (ip, 443)
-                ctx = MagicMock()
-                reply = response.return_value.__enter__.return_value
-                reply.status = 200
-                reply.getheader.return_value = 'digest'
-                observer.probe(query, policy, ctx)
-                self.assertIn(b'GET /live HTTP', ctx.wrap_socket.return_value.sendall.call_args.args[0])
-                reply.status = 204
-                observer.probe(dict(hostname=NAME, private=private, expected='digest', confirm=True), policy, ctx)
-                for change in [dict(hostname='preview.example.com'), dict(hostname='b.' + NAME),
-                               dict(hostname='outside.example.com'), dict(private=not private),
-                               dict(health_path='/bad\r\nX: b'), dict(health_path='/..')]:
-                    with self.subTest(change=change), self.assertRaises(Refused):
-                        observer.probe(dict(query, **change), policy, ctx)
-                policy[NAME] = dict(private=private, addresses=[ip], health_path='/exact')
-                with self.assertRaises(Refused):
-                    observer.probe(query, policy, ctx)
-                observer.probe(dict(query, health_path='/exact'), policy, ctx)
-                policy[NAME]['addresses'] = []
-                with self.assertRaises(Refused):
-                    observer.probe(dict(query, health_path='/exact'), policy, ctx)
+    def test_gateway_probe_path_validation_and_confirmation(self):
+        query = dict(hostname=NAME, expected='digest', health_path='/live')
+        ctx = MagicMock()
+        live = rpc.Effects(context=ctx)
+        with patch('socket.create_connection'), patch('http.client.HTTPResponse') as response:
+            reply = response.return_value.__enter__.return_value
+            reply.status = 200
+            reply.getheader.return_value = 'digest'
+            live.observe(query)
+            self.assertIn(b'GET /live HTTP', ctx.wrap_socket.return_value.sendall.call_args.args[0])
+            reply.status = 204
+            live.observe(dict(query, confirm=True))
+            self.assertIn(b'GET /.well-known/gateway-configuration ', ctx.wrap_socket.return_value.sendall.call_args.args[0])
+            for change in [dict(hostname='*.example.com'), dict(hostname='bad\n' + NAME),
+                           dict(health_path='/bad\r\nX: b'), dict(health_path='/..')]:
+                with self.subTest(change=change), self.assertRaises(Refused):
+                    live.observe(dict(query, **change))

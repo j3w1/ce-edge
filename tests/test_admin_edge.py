@@ -108,20 +108,29 @@ class Authority(unittest.TestCase):
             self.assertFalse(rpc.exchange(['--caller', 'team'], io.BytesIO(b'{}'))['ok'])
             rollback.assert_not_called()
 
-    def test_pinned_observer_and_health(self):
+    def test_gateway_self_probe_and_health(self):
+        from unittest.mock import MagicMock
+        from gateway import digest
         self.publish()
         row = self.call('edge.health')['route']
-        with patch.object(rpc, 'run', return_value=b'ok\n') as run:
-            rpc.Effects().probe(None, row)
-            args, data = run.call_args.args
-            self.assertEqual(args[-1], 'observer')
-            for flag in ['-oStrictHostKeyChecking=yes', '-oIdentitiesOnly=yes', '-oIdentityAgent=none',
-                         '-oClearAllForwardings=yes', '-oForwardAgent=no', '-oControlPath=none']:
-                self.assertIn(flag, args)
-            self.assertEqual(read_json(data)['hostname'], fixture.WEB)
-            run.return_value = b'ok\nextra'
-            with self.assertRaises(Refused):
-                rpc.Effects().probe(None, row)
+        ctx = MagicMock()
+        live = rpc.Effects(context=ctx)
+        with patch('socket.create_connection') as connect, patch('http.client.HTTPResponse') as response, \
+                patch('time.sleep'):
+            reply = response.return_value.__enter__.return_value
+            reply.status = 200
+            reply.getheader.return_value = digest(row)
+            live.probe(None, row)
+            connect.assert_called_once_with(('127.0.0.1', 443), timeout=5)
+            ctx.wrap_socket.assert_called_once_with(connect.return_value.__enter__.return_value,
+                                                    server_hostname=fixture.WEB)
+            sent = ctx.wrap_socket.return_value.sendall.call_args.args[0]
+            self.assertIn(b'GET /ready HTTP/1.1\r\nHost: web.example.com\r\n', sent)
+            reply.getheader.assert_called_once_with('X-Gateway-Route')
+            for status, header in [(200, 'wrong'), (302, digest(row))]:
+                reply.status, reply.getheader.return_value = status, header
+                with self.assertRaisesRegex(Refused, 'gateway test failed'):
+                    live.probe(None, row)
 
     def test_list_distinguishes_last_verified_from_live_health(self):
         self.publish()
@@ -206,3 +215,134 @@ class Authority(unittest.TestCase):
         self.assertEqual(self.registry.read_bytes(), fixture.EMPTY)
         self.assertEqual(lock.read_bytes(), b'')
         self.assertFalse(self.effects.mock_calls)
+
+
+class Client(unittest.TestCase):
+    setUp = fixture.Routes.setUp
+    call = fixture.Routes.call
+    publish = fixture.Routes.publish
+    preview = ['preview', 'open', fixture.WEB, '--to', '20000']
+
+    def run_client(self, argv, *replies):
+        import json
+        import runpy
+        import subprocess
+        client = runpy.run_path('ce-edge')
+        results = [subprocess.CompletedProcess([], 0, stdout=reply if isinstance(reply, bytes)
+                                               else json.dumps(reply).encode()) for reply in replies]
+        with patch('subprocess.run', side_effect=results) as ssh:
+            result = client['run'](argv)
+        self.assertEqual(ssh.call_count, len(replies))
+        return result
+
+    def success(self, result):
+        return dict(api_version=API, ok=True, result=result)
+
+    def test_site_undo_plan_preserves_approval(self):
+        params = dict(target='192.0.2.2:8080')
+        plan = self.call('route.site.set', fixture.SITE, check=True, **params)
+        self.edge.permit.write_text(plan['approval'])
+        self.call('route.site.set', fixture.SITE, **params)
+        undo = self.call('route.undo', fixture.SITE, check=True)
+        reply = self.run_client(['undo', fixture.SITE, '--check'], self.success(undo))
+        self.assertEqual(reply, self.success(undo))
+        self.edge.permit.write_bytes(reply['result']['approval'].encode())
+        self.call('route.undo', fixture.SITE)
+        self.assertNotIn(fixture.SITE, self.edge.load()['routes'])
+
+    @patch('http.client.HTTPSConnection')
+    def test_private_set_rejects_public_peer_before_get(self, https):
+        target = '/run/tools/web.sock'
+        result = self.call('route.private.set', fixture.CHAT, 'tools', target=target)
+        listed = self.edge.request('tools', dict(api_version=API, op='route.list', params={}))
+        undo = self.call('route.undo', fixture.CHAT, 'tools')
+        https.return_value.sock.getpeername.return_value = ('192.0.2.1', 443)
+        https.return_value.getresponse.return_value.status = 200
+        reply = self.run_client(['name', 'add', fixture.CHAT, '--to', target],
+                                self.success(result), self.success(listed), self.success(undo))
+        https.return_value.request.assert_not_called()
+        self.assertFalse(reply['ok'])
+        self.assertEqual(reply['undo'], self.success(undo))
+
+    def test_private_set_and_restore_cannot_duplicate_unmanaged_name(self):
+        from gateway import encode
+        doors = self.base / 'door.d'
+        doors.mkdir()
+        self.edge.doors = doors
+        target = '/run/tools/web.sock'
+        self.call('route.private.set', fixture.CHAT, 'tools', target=target)
+        self.call('route.remove', fixture.CHAT, 'tools')
+        for name, socket in [(fixture.CHAT, target), ('second.example.com', '/run/second/web.sock')]:
+            (doors / (name + '.json')).write_bytes(encode(dict(name=name, certificate=name, socket=socket)))
+        original = {p: p.read_bytes() for p in doors.iterdir()}
+        registry = self.registry.read_bytes()
+        self.effects.reset_mock()
+        for op, params in [('route.private.set', dict(target=target)), ('route.undo', {})]:
+            with self.subTest(op=op), self.assertRaisesRegex(Refused, 'door drift'):
+                self.call(op, fixture.CHAT, 'tools', **params)
+        self.assertEqual(original, {p: p.read_bytes() for p in doors.iterdir()})
+        self.assertEqual(registry, self.registry.read_bytes())
+        self.assertFalse(self.effects.mock_calls)
+
+    @patch('http.client.HTTPSConnection')
+    def test_partial_replies_do_not_confirm_set_or_undo(self, https):
+        result = self.publish()
+        for missing in ['expires_at', 'visibility']:
+            row = dict(result['after'])
+            del row[missing]
+            with self.subTest(missing=missing), self.assertRaises(KeyError):
+                self.run_client(self.preview, self.success(dict(result, after=row)))
+        https.assert_not_called()
+        partial = self.run_client(['undo', fixture.WEB], self.success(dict(changed=fixture.WEB)))
+        self.assertFalse(partial['ok'])
+
+    @patch('http.client.HTTPSConnection')
+    def test_real_health_path_and_public_digest(self, https):
+        from gateway import digest
+        result = self.publish()
+        reply = https.return_value.getresponse.return_value
+        reply.status = 200
+        reply.getheader.return_value = digest(result['after'])
+        self.assertEqual(self.run_client(self.preview, self.success(result)), self.success(result))
+        https.return_value.request.assert_called_once_with('GET', '/ready')
+        reply.getheader.return_value = 'stale'
+        listed = self.edge.request('team', dict(api_version=API, op='route.list', params={}))
+        refused = dict(api_version=API, ok=False, error='busy')
+        failure = self.run_client(self.preview, self.success(result), self.success(listed), refused)
+        self.assertFalse(failure['ok'])
+        self.assertEqual(failure['undo'], refused)
+
+    @patch('http.client.HTTPSConnection')
+    def test_private_client_check_and_no_undo_on_unclear_set(self, https):
+        target = '/run/tools/web.sock'
+        argv = ['name', 'add', fixture.CHAT, '--to', target]
+        result = self.call('route.private.set', fixture.CHAT, 'tools', target=target)
+        for unclear in [b'{', b'{"ok":false,"ok":true,"api_version":"ce-edge/v1"}',
+                        dict(api_version=API, ok=False, error='busy')]:
+            self.assertFalse(self.run_client(argv, unclear)['ok'])
+        for bad in [dict(result, changed=fixture.WEB), dict(result, tested=[]),
+                    dict(result, after=dict(result['after'], target='/run/wrong/web.sock'))]:
+            with self.assertRaises(ValueError):
+                self.run_client(argv, self.success(bad))
+        for other in [argv + ['--check'], ['remove', fixture.CHAT], ['preview', 'close', fixture.WEB],
+                      ['undo', fixture.CHAT]]:
+            self.run_client(other, self.success(result))
+        https.assert_not_called()
+        https.return_value.sock.getpeername.return_value = ('100.64.0.2', 443)
+        https.return_value.getresponse.return_value.status = 204
+        self.assertTrue(self.run_client(argv, self.success(result))['ok'])
+        https.assert_called_once_with(fixture.CHAT, timeout=5)
+        https.return_value.request.assert_called_once_with('GET', '/ready')
+
+    @patch('http.client.HTTPSConnection')
+    def test_client_never_undoes_a_replacement_or_uncertain_readback(self, https):
+        https.return_value.request.side_effect = TimeoutError
+        published = self.success(self.publish())
+        self.now += 1
+        self.publish()
+        listed = self.edge.request('team', dict(api_version=API, op='route.list', params={}))
+        for reply in [self.success(listed), self.success(dict(routes=[], last_verified={})), b'',
+                      dict(api_version=API, ok=False, error='busy')]:
+            failure = self.run_client(self.preview, published, reply)
+            self.assertFalse(failure['ok'])
+            self.assertIsNone(failure['undo'])

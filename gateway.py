@@ -120,14 +120,10 @@ def health_path(value):
 def lookup(policy, name):
     """An exact entry, even if disabled, always shadows its parent zone."""
     label, _, parent = hostname(name).partition('.')
-    if name in policy:
-        return policy[name]
-    if '*.' + name in policy:
-        return None
+    if name in policy or '*.' + name in policy:
+        return policy.get(name)
     zone = policy.get('*.' + parent)
-    if zone and '.' in parent and label not in zone.get('reserved', []):
-        return zone
-    return None
+    return zone if zone and '.' in parent and label not in zone.get('reserved', []) else None
 
 
 def validate_grants(grants):
@@ -163,15 +159,14 @@ def validate_grants(grants):
         health_path(grant['health_path'])
         if kind == 'private':
             require(len(grant['targets']) == 1, 'one fixed socket per private name')
+            socket_path(grant['targets'][0])
+            continue
         for target in grant['targets']:
-            if kind == 'private':
-                socket_path(target)
-            else:
-                addr, _, port = target.partition(':')
-                ipaddress.IPv4Address(addr)
-                require(re.fullmatch('[1-9][0-9]{0,4}', port) and int(port) <= 65535)
-                if kind == 'preview':
-                    require(20000 <= int(port) <= 20999)
+            addr, _, port = target.partition(':')
+            ipaddress.IPv4Address(addr)
+            require(re.fullmatch('[1-9][0-9]{0,4}', port) and int(port) <= 65535)
+            if kind == 'preview':
+                require(20000 <= int(port) <= 20999)
     return grants
 
 
@@ -200,7 +195,7 @@ def entry(name, grant, target, expiry, path=None):
 
 
 def expiry_guard(expiry):
-    """Fail closed at the deadline even when the timer or the outside probe is down."""
+    """Fail closed at the deadline even when the timer is down."""
     if expiry is None:
         return ''
     digits = str(expiry)
@@ -264,8 +259,7 @@ class Gateway:
                  doors=CONFIG / 'door.d', certs=CONFIG / 'certs'):
         self.registry = state / 'routes.json'
         self.conf = conf / '70-gateway.conf'
-        self.pending = state / 'rollback.json'
-        self.permit = state / 'approved.json'
+        self.pending, self.permit = state / 'rollback.json', state / 'approved.json'
         self.grants = validate_grants(grants)
         self.effects, self.clock = effects, clock
         self.doors, self.certs = doors, certs
@@ -288,9 +282,7 @@ class Gateway:
         return doc
 
     def projection(self, name, row):
-        if row is None:
-            return None
-        return encode(dict(name=name, certificate=row['certificate'], socket=row['target']))
+        return row and encode(dict(name=name, certificate=row['certificate'], socket=row['target']))
 
     def door_path(self, name):
         return self.doors / ('gateway-' + digest(name) + '.json')
@@ -305,7 +297,8 @@ class Gateway:
             if key in backup:
                 atomic(path, None if backup[key] is None else backup[key].encode())
         self.effects.reload()
-        self.effects.confirm(name, 'door' in backup, previous)
+        if 'door' not in backup:
+            self.effects.confirm(name, False, previous)
         atomic(self.pending, None)
 
     def commit(self, doc, name, old, new, approval):
@@ -313,13 +306,13 @@ class Gateway:
                    'nginx': (self.conf, render(doc['routes'], self.certs))}
         if (old or new)['kind'] == 'private':
             changes['door'] = self.door_path(name), self.projection(name, new)
+        else:
+            self.effects.confirm(name, False, old)
         backup = {'name': name}
         for key, (path, data) in changes.items():
             require(data is None or len(data) <= 2**20)
             require((before := read(path)) is not None or key != 'registry', 'route list missing')
             backup[key] = None if before is None else before.decode()
-        # If the observer cannot verify the starting state, recovery could block all owners.
-        self.effects.confirm(name, 'door' in backup, old)
         if approval is not None:
             require(read(self.permit) == approval.encode(), 'approval required')
             atomic(self.permit, None)
@@ -328,12 +321,12 @@ class Gateway:
             for path, data in changes.values():
                 atomic(path, data)
             self.effects.reload()
-            self.effects.probe(old, new)
-            if new:
-                doc['previous'][name]['verified_at'] = int(self.clock())
-                verified = encode(doc)
-                require(len(verified) <= 2**20, 'route list full')
-                atomic(self.registry, verified)
+            if 'door' not in changes:
+                self.effects.probe(old, new)
+                if new:
+                    doc['previous'][name]['verified_at'] = int(self.clock())
+                    require(len(verified := encode(doc)) <= 2**20, 'route list full')
+                    atomic(self.registry, verified)
             atomic(self.pending, None)
         except BaseException:
             if self.pending.exists():
@@ -383,23 +376,21 @@ class Gateway:
             require(read(self.door_path(name)) == self.projection(name, old), 'door drift')
         if op == 'edge.health':
             require(set(params) == {'hostname'} and old)
-            if not check:
+            tested = not check and old['kind'] != 'private'
+            if tested:
                 self.effects.probe(old, old)
-            return {'route': old, 'tested': not check}
+            return {'route': old, 'tested': tested}
         if op in KINDS:
             require(KINDS[op] == grant['kind'])
-            fields = {'hostname', 'target'}
+            preview = grant['kind'] == 'preview'
+            require(set(params) - ({'health_path', 'ttl_hours'} if preview else set()) == {'hostname', 'target'})
             expiry = None
-            if grant['kind'] == 'preview':
-                fields.add('ttl_hours')
-                if 'health_path' in params:
-                    fields.add('health_path')
-                    health_path(params['health_path'])
+            if preview:
                 ttl = params.get('ttl_hours')
                 require(type(ttl) is int and 1 <= ttl <= 168)
                 expiry = int(self.clock()) + ttl * 3600
-            require(set(params) == fields)
-            new = entry(name, grant, params['target'], expiry, params.get('health_path'))
+            path = health_path(params['health_path']) if 'health_path' in params else None
+            new = entry(name, grant, params['target'], expiry, path)
         else:
             require(set(params) == {'hostname'})
             if op == 'route.undo':
@@ -413,6 +404,9 @@ class Gateway:
         require(old != new, 'no change')
         if new:
             self.valid(name, new)
+            if new['kind'] == 'private':
+                require(all(read_json(read(p, 4096)).get('name') != name for p in self.doors.iterdir()
+                            if p.suffix == '.json' and p != self.door_path(name)), 'door drift')
             require(new['expires_at'] is None or new['expires_at'] > self.clock(), 'expired')
             require(not any(key != name and row['target'] == new['target']
                             for key, row in routes.items()), 'destination already in use')
@@ -429,15 +423,16 @@ class Gateway:
             return plan
         if 'approval' in plan:
             require(read(self.permit) == plan['approval'].encode(), 'approval required')
-        if new and new['kind'] != 'private':
-            self.effects.upstream(new)
         if new:
+            if new['kind'] != 'private':
+                self.effects.upstream(new)
             routes[name] = new
         else:
             del routes[name]
         history[name] = {'owner': caller, 'route': old}
         self.commit(doc, name, old, new, plan.get('approval'))
-        return dict(changed=name, tested=['nginx', 'outside'], undo='route.undo')
+        tested = ['nginx'] if grant['kind'] == 'private' else ['nginx', 'gateway']
+        return dict(changed=name, tested=tested, undo='route.undo', after=new)
 
     def expire(self):
         failed = []

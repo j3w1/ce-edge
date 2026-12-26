@@ -40,6 +40,13 @@ class Routes(unittest.TestCase):
     def publish(self, port=20000, **kw):
         return self.call('route.preview.set', target=f'192.0.2.1:{port}', ttl_hours=2, **kw)
 
+    def test_set_identifies_the_exact_entry_for_client_undo(self):
+        result = self.publish()
+        self.assertEqual(result['tested'], ['nginx', 'gateway'])
+        self.assertEqual(result['after'], self.edge.load()['routes'][WEB])
+        self.now += 1
+        self.assertNotEqual(result['after'], self.publish()['after'])
+
     def test_validate_before_write(self):
         for invalid in [True, 0, -1, 169, 2.0]:
             with self.assertRaises(Refused):
@@ -109,9 +116,10 @@ class Routes(unittest.TestCase):
         self.call('route.private.set', CHAT, 'tools', target='/run/tools/web.sock')
         path = self.edge.door_path(CHAT)
         original = self.registry.read_bytes(), path.read_bytes()
-        self.effects.probe.side_effect = RuntimeError('outside')
+        self.effects.reload.side_effect = [RuntimeError('nginx'), None]
         with self.assertRaises(RuntimeError):
             self.call('route.remove', CHAT, 'tools')
+        self.effects.probe.assert_not_called()
         self.assertEqual((self.registry.read_bytes(), path.read_bytes()), original)
         self.assertFalse(self.conf.exists())
 
@@ -186,12 +194,21 @@ class Routes(unittest.TestCase):
         self.assertFalse(self.edge.pending.exists())
         self.effects.confirm.assert_called_with(WEB, False, old)
 
-    def test_new_private_rollback_requires_verified_absence(self):
-        self.effects.probe.side_effect = RuntimeError('outside')
+    def test_private_routes_skip_gateway_probe_and_report_nginx_only(self):
+        params = dict(target='/run/tools/web.sock')
+        self.effects.reload.side_effect = [RuntimeError('nginx'), None]
         with self.assertRaises(RuntimeError):
-            self.call('route.private.set', CHAT, 'tools', target='/run/tools/web.sock')
-        self.assertEqual(self.effects.confirm.call_args_list,
-                         [call(CHAT, True, None), call(CHAT, True, None)])
+            self.call('route.private.set', CHAT, 'tools', **params)
+        self.assertEqual(self.registry.read_bytes(), EMPTY)
+        self.assertFalse(self.edge.door_path(CHAT).exists())
+        self.assertFalse(self.edge.pending.exists())
+        self.effects.reload.side_effect = None
+        result = self.call('route.private.set', CHAT, 'tools', **params)
+        self.assertEqual(result['tested'], ['nginx'])
+        self.assertIs(self.call('edge.health', CHAT, 'tools')['tested'], False)
+        self.assertEqual(self.call('route.undo', CHAT, 'tools')['tested'], ['nginx'])
+        self.effects.confirm.assert_not_called()
+        self.effects.probe.assert_not_called()
 
     def missing_dns(self, missing):
         import socket
@@ -224,8 +241,10 @@ class Routes(unittest.TestCase):
 
     def test_missing_dns_for_new_private_name(self):
         self.missing_dns(CHAT)
-        self.refused_without_writes(lambda: self.call('route.private.set', CHAT, 'tools',
-                                                       target='/run/tools/web.sock'))
+        self.call('route.private.set', CHAT, 'tools', target='/run/tools/web.sock')
+        result = self.edge.request('tools', dict(api_version=API, op='route.list', params={}))
+        self.assertIsNone(result['last_verified'][CHAT])
+        self.effects.confirm.assert_not_called()
         self.other_owner_can_publish_and_expire('team')
 
     def test_missing_dns_for_new_public_name(self):
