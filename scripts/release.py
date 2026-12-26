@@ -171,7 +171,13 @@ def activate(record, name, target):
     record['before'] = baseline()
     record['prior'] = receipt_data(VERIFIED)
     atomic(PENDING, encode(record))
-    LIB.mkdir(mode=0o755, exist_ok=True)
+    # Create the wrapper's directory traversable in one step. Never chmod an
+    # existing installation or leave a root-only directory after a stop.
+    mask = os.umask(0o022)
+    try:
+        LIB.mkdir(mode=0o755, exist_ok=True)
+    finally:
+        os.umask(mask)
     sync(LIB.parent)
     write_files(record['new'])
     if record['before']['fresh']:

@@ -67,14 +67,14 @@ def sync_receipt(fd):
 
 
 os.fsync = sync_receipt
-# Include the gateway's nginx test, reload and active check even after re-import.
+# The installer passes tuples and the gateway passes lists, even after re-import.
 import subprocess
 command = subprocess.run
 
 
 def traced(args, **kwargs):
     result = command(args, **kwargs)
-    if isinstance(args, list) and args[0] in ('systemctl', 'nginx'):
+    if isinstance(args, (list, tuple)) and args[0] in ('systemctl', 'nginx'):
         after(' '.join(args))
     return result
 

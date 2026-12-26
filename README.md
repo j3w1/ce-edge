@@ -30,7 +30,7 @@ scripts/check.py
 scripts/switch-on.py "$NAME" "$TARGET"
 ```
 
-Install stages the gateway files without changing the active program. Check verifies checksums, Python syntax and nginx configuration. Switch-on holds the route lock from backup through the final check. It updates the gateway program and expiry timer and runs `try.py` to open, test and remove the preview. The test uses a copy of the registry to preserve route history and deadlines. It leaves caller keys, SSH, the firewall, other sites, the client and the private listener alone.
+Install stages the gateway files without changing the active program. Check verifies checksums, Python syntax and nginx configuration. Switch-on holds the route lock from backup through the final check. It updates the gateway program and expiry timer and runs `try.py` to open, test and remove the preview. The test reserves its name only in a copy of the registry, so it works even when all 256 live slots are taken. It leaves route history, deadlines, caller keys, SSH, the firewall, other sites, the client and the private listener alone.
 
 An activation failure triggers undo. After an interruption, even after reboot, run `scripts/undo.py` from the same package before retrying. It restores the previous installation and reports the resulting version. Repeating undo is safe. The previous installation remains available until the next successful update. To repeat the live test, run `scripts/try.py "$NAME" "$TARGET"`. A failed live test also triggers undo.
 
@@ -79,7 +79,7 @@ Append the caller's public key. Give that account only the matching literal sudo
 gateway-team ALL=(root) NOPASSWD: /usr/local/bin/ce-edge-rpc --caller team
 ```
 
-Keep the executable `forced` and Python modules under `/usr/local/lib/ce-edge`, and `ce-edge-rpc` in `/usr/local/bin`. All program, configuration and state paths including parent directories must be root-controlled and unwritable by callers. Keep `/var/lib/ce-edge` mode 0700. Use root-owned regular files. Do not reuse a general administration key.
+Keep the executable `forced` and Python modules under `/usr/local/lib/ce-edge`, and `ce-edge-rpc` in `/usr/local/bin`. Switch-on creates the program directory with mode 0755 even under umask 077. Updates preserve existing directory permissions, so make sure the caller can traverse the directory to run `forced`. All program, configuration and state paths including parent directories must be root-controlled and unwritable by callers. Keep `/var/lib/ce-edge` mode 0700. Use root-owned regular files. Do not reuse a general administration key.
 
 The complete name allocation in `/etc/ce-edge/grants.json` is checked before first use, replacement, signing, removal and undo. Give each destination to its intended caller only. Reserve names managed elsewhere with an ownerless exact entry. Each preview port must resolve uniquely in the grant. For example
 
