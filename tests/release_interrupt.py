@@ -10,7 +10,7 @@ import release
 import gateway
 
 sys.argv = ['switch-on.py', *args]
-events = Path('/root/steps')
+events = Path.cwd() / 'steps'
 steps = []
 
 
