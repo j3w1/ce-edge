@@ -217,6 +217,22 @@ def numbered_failures(before, backup):
             assert VERIFIED.read_bytes() == backup
 
     stage(new)
+    interrupt('switch-on', 'remove pending.json')
+    assert state() == before and not PENDING.exists() and VERIFIED.read_bytes() == backup
+
+    # After a process exit the previous receipt must be recoverable from disk.
+    stage(new)
+    interrupt('switch-on', 'durable verified.json', 'stop')
+    assert VERIFIED.read_bytes() != backup and PENDING.exists()
+    added = CONF / '15-intervening.conf'
+    edit = b'server { listen 80; server_name intervening.example.test; return 204; }\n'
+    added.write_bytes(edit)
+    undo(new, previous, before)
+    assert VERIFIED.read_bytes() == backup and added.read_bytes() == edit
+    added.unlink()
+    print('Numbered update restored the previous receipt across staging, publication and interruption')
+
+    stage(new)
     interrupt('switch-on', 'route.preview.set', 'stop')
     trial_https()
     stale = Path('/run/stale-nginx')

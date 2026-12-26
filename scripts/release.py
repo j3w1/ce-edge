@@ -131,6 +131,7 @@ def version():
 def restore(record, receipt):
     if 'before' in record:
         before = record['before']
+        sites = foreign()
         if receipt == PENDING and hashlib.sha256(read(ROUTES) or EMPTY).hexdigest() == before['routes']:
             # The temporary test projection can survive a power loss.
             config = before['config']
@@ -147,19 +148,28 @@ def restore(record, receipt):
         if FILES[TIMER].exists():
             set_timer(*before['timer'])
         reload_nginx()
+        if 'trial_name' in record:
+            from rpc import Effects
+            Effects().confirm(record['trial_name'], False, None)
         require(snapshot() == before['files'] and timer() == before['timer'], 'restore incomplete')
-        require(foreign() == before['sites'], 'site files changed')
+        require(foreign() == sites, 'site files changed')
         old = before['files']['VERSION']
         if old:
             require(version() == old[1].strip(), 'unexpected restored version')
     for path in TRIAL:
         atomic(path, None)
-    print('After undo:', version())
+    if 'prior' in record:
+        prior = record['prior']
+        if receipt == PENDING and receipt_data(VERIFIED) != prior:
+            atomic(VERIFIED, None if prior is None else prior.encode())
+    restored = version()
     atomic(receipt, None)
+    print('After undo:', restored)
 
 
 def activate(record, name, target):
     record['before'] = baseline()
+    record['prior'] = receipt_data(VERIFIED)
     atomic(PENDING, encode(record))
     LIB.mkdir(mode=0o755, exist_ok=True)
     sync(LIB.parent)
@@ -173,21 +183,39 @@ def activate(record, name, target):
 
 
 def verify(record, name, target):
+    def remember(hostname):
+        record['trial_name'] = hostname
+        atomic(PENDING, encode(record))
+
     sys.path.insert(0, str(LIB))
     sys.modules.pop('rpc', None)
-    runpy.run_path(str(PACKAGE / 'scripts/try.py'))['exercise'](name, target, *TRIAL)
+    runpy.run_path(str(PACKAGE / 'scripts/try.py'))['exercise'](name, target, *TRIAL, remember)
     for path in TRIAL:
         atomic(path, None)
     require(snapshot() == record['new'] and timer() == [True, True], 'activation incomplete')
     require(hashlib.sha256(read(ROUTES)).hexdigest() == record['before']['routes'], 'route list changed')
     require(foreign() == record['before']['sites'], 'site files changed')
     require(version() == record['new']['VERSION'][1].strip(), 'wrong installed version')
-    os.replace(PENDING, VERIFIED)
-    sync(WORK)
+    # Keep the pending snapshot (including the previous receipt) until the
+    # replacement and its directory entry are durable. Never chain snapshots.
+    atomic(VERIFIED, encode({k: v for k, v in record.items() if k not in ('prior', 'trial_name')}))
+    atomic(PENDING, None)
+
+
+def recover(record):
+    # An error syncing the last unlink can leave only the in-memory snapshot.
+    if 'before' in record and not PENDING.exists():
+        atomic(PENDING, encode(record))
+    restore(record, PENDING)
+
+
+def receipt_data(path):
+    data = read(path, 8 << 20)
+    return data.decode() if data is not None else None
 
 
 def receipt(path):
-    data = read(path, 8 << 20)
+    data = receipt_data(path)
     return read_json(data) if data else None
 
 
@@ -214,7 +242,11 @@ def main(step):
         if step == 'install':
             require(not pending, 'undo unfinished update first')
             require(not verified or verified['id'] != identity, 'already installed')
-            atomic(PENDING, encode(dict(id=identity, new=staged(), checked=False)))
+            try:
+                atomic(PENDING, encode(dict(id=identity, new=staged(), checked=False)))
+            except BaseException:
+                atomic(PENDING, None)
+                raise
             return
         if step == 'try':
             require(not pending and verified and verified['id'] == identity, 'switch on first')
@@ -222,15 +254,14 @@ def main(step):
             require(current['files'] == verified['new'], 'installed files changed')
             for key in ('config', 'routes', 'sites'):
                 verified['before'][key] = current[key]
-            atomic(VERIFIED, encode(verified))
-            os.replace(VERIFIED, PENDING)
-            sync(WORK)
+            # A failed repeat trial undoes the installed release itself.
+            verified['prior'] = None
             try:
+                atomic(PENDING, encode(verified))
                 check(verified)
                 verify(verified, *sys.argv[1:])
             except BaseException:
-                if PENDING.exists():
-                    restore(verified, PENDING)
+                recover(verified)
                 raise
             return
         require(pending and 'before' not in pending, 'install first or undo interrupted update')
@@ -243,6 +274,5 @@ def main(step):
                 require(pending['checked'], 'check first')
                 activate(pending, *sys.argv[1:])
         except BaseException:
-            if PENDING.exists():
-                restore(receipt(PENDING), PENDING)
+            recover(pending)
             raise

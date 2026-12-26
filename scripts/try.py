@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 
-def exercise(name, target, registry, rollback):
+def exercise(name, target, registry, rollback, remember):
     from gateway import API, atomic, lookup, read, require
     import rpc
 
@@ -13,6 +13,7 @@ def exercise(name, target, registry, rollback):
     require(name not in original['routes'], 'test name already active')
     grant = lookup(edge.grants, name)
     require(grant and grant['kind'] == 'preview', 'test preview grant required')
+    remember(name)
 
     # Use the live listener and real gateway writer, but a private copy of the
     # registry. Closing a preview must not consume history or change deadlines.

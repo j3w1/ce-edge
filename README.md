@@ -34,6 +34,8 @@ Install stages the gateway files without changing the active program. Check veri
 
 An activation failure triggers undo. After an interruption, even after reboot, run `scripts/undo.py` from the same package before retrying. It restores the previous installation and reports the resulting version. Repeating undo is safe. The previous installation remains available until the next successful update. To repeat the live test, run `scripts/try.py "$NAME" "$TARGET"`. A failed live test also triggers undo.
 
+During an update the pending record keeps the previous receipt until the new one is durable. If the trial is interrupted, undo checks that the HTTPS listener rejects the test name before clearing that record. If the listener still answers, correct the reload problem and run undo again. Leave the recovery files in place. Undo preserves unrelated sites added or edited since installation.
+
 ## Caller contract
 
 Run `ce-edge list --json` first. Each entry gives the owner, target, visibility, health path, expiry in Unix seconds, certificate reference and DNS mode. `last_verified` gives the Unix time of the last change-time verification, or null when unknown. Private routes can retain a historical timestamp after an upgrade. New private changes leave it null. Use `ce-edge health` for the [gateway summary](CONTRACT.md#edgehealth) and `ce-edge health NAME` for a fresh gateway check of your own public route. Every command accepts `--check` and `--json`. Output is always JSON. A check validates and describes the request without writing route state, contacting upstreams or ordering certificates. Route checks take the same nonblocking exclusive lock as writers and may create its empty runtime file.

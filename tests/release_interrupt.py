@@ -49,7 +49,7 @@ def wrap(module, attribute, label):
     setattr(module, attribute, traced)
 
 
-wrap(release, 'atomic', lambda path, data: 'write ' + path.name)
+wrap(release, 'atomic', lambda path, data: ('remove ' if data is None else 'write ') + path.name)
 wrap(release, 'baseline', lambda: 'baseline')
 wrap(release, 'sync', lambda path: 'fsync ' + str(path))
 wrap(gateway, 'atomic', lambda path, data: 'gateway write ' + path.name)
