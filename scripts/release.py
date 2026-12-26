@@ -1,0 +1,243 @@
+"""Root-only gateway update. Run from a trusted, verified package."""
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+PACKAGE = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(PACKAGE))
+from gateway import LOCK, STATE, SCHEMA, atomic, encode, locked, read, read_json, require
+
+LIB = Path('/usr/local/lib/ce-edge')
+UNITS = Path('/etc/systemd/system')
+TIMER = 'gateway-expire.timer'
+CONF = Path('/etc/nginx/conf.d/70-gateway.conf')
+ROUTES = STATE / 'routes.json'
+EMPTY = encode(dict(schema=SCHEMA, routes={}, previous={}))
+WORK = STATE / 'release-state'
+PENDING = WORK / 'pending.json'
+VERIFIED = WORK / 'verified.json'
+FILES = {n: LIB / n for n in ('gateway.py', 'certificates.py', 'rpc.py', 'health.py',
+                              'expire.py', 'forced', 'VERSION', 'COMMIT')}
+FILES.update({'ce-edge-rpc': Path('/usr/local/bin/ce-edge-rpc'),
+              TIMER: UNITS / TIMER, 'gateway-expire.service': UNITS / 'gateway-expire.service'})
+
+
+def run(*args):
+    return subprocess.run(args, check=True, capture_output=True, timeout=30,
+                          env={'PATH': '/usr/bin:/usr/sbin', 'LANG': 'C'}).stdout
+
+
+def reload_nginx():
+    run('nginx', '-t')
+    run('systemctl', 'reload', 'nginx')
+    run('systemctl', 'is-active', '--quiet', 'nginx')
+
+
+def timer():
+    # A missing unit is expected on a fresh install. Fail on other unknown states.
+    fields = dict(line.split('=', 1) for line in run(
+        'systemctl', 'show', '-p', 'LoadState,UnitFileState,ActiveState', TIMER).decode().splitlines())
+    if fields['LoadState'] == 'not-found':
+        return [False, False]
+    require(fields['LoadState'] == 'loaded' and fields['UnitFileState'] in ('enabled', 'disabled')
+            and fields['ActiveState'] in ('active', 'inactive'), 'unexpected timer state')
+    return [fields['UnitFileState'] == 'enabled', fields['ActiveState'] == 'active']
+
+
+def set_timer(enabled, active):
+    run('systemctl', 'enable' if enabled else 'disable', TIMER)
+    run('systemctl', 'start' if active else 'stop', TIMER)
+
+
+def snapshot():
+    return {name: None if (data := read(path)) is None else [path.stat().st_mode & 0o777, data.decode()]
+            for name, path in FILES.items()}
+
+
+def write_files(files):
+    for name, path in FILES.items():
+        if files[name] is None:
+            if path.exists():
+                atomic(path, None)
+            continue
+        mode, text = files[name]
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            try:
+                out.write(text.encode())
+                out.flush()
+                os.fchmod(out.fileno(), mode)
+                os.fsync(out.fileno())
+                os.replace(out.name, path)
+            finally:
+                Path(out.name).unlink(missing_ok=True)
+        sync(path.parent)
+
+
+def sync(directory):
+    fd = os.open(directory, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def staged():
+    return {name: [0o755 if name in ('forced', 'ce-edge-rpc') else 0o644, read(PACKAGE / name).decode()]
+            for name in FILES}
+
+
+def check(record):
+    run('sha256sum', '--check', '--strict', str(PACKAGE / 'SHA256SUMS'))
+    require(staged() == record['new'], 'staged payload changed')
+    for name, (_, text) in record['new'].items():
+        if name.endswith('.py') or name == 'ce-edge-rpc':
+            compile(text, name, 'exec')
+    require(not (STATE / 'rollback.json').exists(), 'route recovery required')
+    run('nginx', '-t')
+
+
+def foreign():
+    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+            for folder in (CONF.parent, Path('/etc/nginx/sites-enabled'))
+            for p in folder.glob('*') if p != CONF and p.is_file()}
+
+
+def baseline():
+    registry = read(ROUTES)
+    config = read(CONF)
+    if registry is None:
+        require(config is None, 'missing route list')
+    else:
+        import rpc
+        rpc.gateway().load()
+    return dict(files=snapshot(), timer=timer(), sites=foreign(), fresh=registry is None,
+                routes=hashlib.sha256(registry or EMPTY).hexdigest(),
+                config=None if config is None else config.decode())
+
+
+def version():
+    if not (LIB / 'VERSION').exists():
+        return 'hand install' if (LIB / 'rpc.py').exists() else 'uninstalled'
+    return run(sys.executable, '-I', '-B', '-c',
+               f'import sys; sys.path.insert(0, "{LIB}"); import health; print(health.version())').decode().strip()
+
+
+def restore(record, receipt):
+    if 'before' in record:
+        before = record['before']
+        if receipt == PENDING and hashlib.sha256(read(ROUTES) or EMPTY).hexdigest() == before['routes']:
+            # The temporary test projection can survive a power loss.
+            config = before['config']
+            original = None if config is None else config.encode()
+            if read(CONF) != original:
+                atomic(CONF, original)
+        if before['fresh'] and read(ROUTES) == EMPTY:
+            atomic(ROUTES, None)
+        run('systemctl', 'daemon-reload')
+        if FILES[TIMER].exists():
+            set_timer(False, False)
+        write_files(before['files'])
+        run('systemctl', 'daemon-reload')
+        if FILES[TIMER].exists():
+            set_timer(*before['timer'])
+        reload_nginx()
+        require(snapshot() == before['files'] and timer() == before['timer'], 'restore incomplete')
+        require(foreign() == before['sites'], 'site files changed')
+        old = before['files']['VERSION']
+        if old:
+            require(version() == old[1].strip(), 'unexpected restored version')
+    print('After undo:', version())
+    atomic(receipt, None)
+
+
+def activate(record, name, target):
+    record['before'] = baseline()
+    atomic(PENDING, encode(record))
+    LIB.mkdir(mode=0o755, exist_ok=True)
+    sync(LIB.parent)
+    write_files(record['new'])
+    if record['before']['fresh']:
+        atomic(ROUTES, EMPTY)
+    run('systemctl', 'daemon-reload')
+    set_timer(True, True)
+    reload_nginx()
+    verify(record, name, target)
+
+
+def verify(record, name, target):
+    sys.path.insert(0, str(LIB))
+    sys.modules.pop('rpc', None)
+    runpy.run_path(str(PACKAGE / 'scripts/try.py'))['exercise'](name, target)
+    require(snapshot() == record['new'] and timer() == [True, True], 'activation incomplete')
+    require(hashlib.sha256(read(ROUTES)).hexdigest() == record['before']['routes'], 'route list changed')
+    require(foreign() == record['before']['sites'], 'site files changed')
+    require(version() == record['new']['VERSION'][1].strip(), 'wrong installed version')
+    os.replace(PENDING, VERIFIED)
+    sync(WORK)
+
+
+def receipt(path):
+    data = read(path, 8 << 20)
+    return read_json(data) if data else None
+
+
+def main(step):
+    require(os.geteuid() == 0, 'root required')
+    os.chdir(PACKAGE)
+    with locked(LOCK):
+        STATE.mkdir(mode=0o700, exist_ok=True)
+        sync(STATE.parent)
+        WORK.mkdir(mode=0o700, exist_ok=True)
+        sync(STATE)
+        identity = [read(PACKAGE / n).decode().strip() for n in ('VERSION', 'COMMIT')]
+        pending = receipt(PENDING)
+        if pending:
+            require(pending['id'] == identity, 'another release pending')
+        if step == 'undo':
+            current = pending or receipt(VERIFIED)
+            if current and current['id'] == identity:
+                restore(current, PENDING if pending else VERIFIED)
+            else:
+                print('After undo:', version())
+            return
+        verified = receipt(VERIFIED)
+        if step == 'install':
+            require(not pending, 'undo unfinished update first')
+            require(not verified or verified['id'] != identity, 'already installed')
+            atomic(PENDING, encode(dict(id=identity, new=staged(), checked=False)))
+            return
+        if step == 'try':
+            require(not pending and verified and verified['id'] == identity, 'switch on first')
+            current = baseline()
+            require(current['files'] == verified['new'], 'installed files changed')
+            for key in ('config', 'routes', 'sites'):
+                verified['before'][key] = current[key]
+            atomic(VERIFIED, encode(verified))
+            os.replace(VERIFIED, PENDING)
+            sync(WORK)
+            try:
+                check(verified)
+                verify(verified, *sys.argv[1:])
+            except BaseException:
+                if PENDING.exists():
+                    restore(verified, PENDING)
+                raise
+            return
+        require(pending and 'before' not in pending, 'install first or undo interrupted update')
+        try:
+            check(pending)
+            if step == 'check':
+                pending['checked'] = True
+                atomic(PENDING, encode(pending))
+            else:
+                require(pending['checked'], 'check first')
+                activate(pending, *sys.argv[1:])
+        except BaseException:
+            if PENDING.exists():
+                restore(receipt(PENDING), PENDING)
+            raise
