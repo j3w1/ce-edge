@@ -1,14 +1,18 @@
 """One bounded JSON exchange per forced SSH command."""
+from contextlib import closing
 import http.client
 import json
 import os
 from pathlib import Path
 import signal
+import socket
+import ssl
 import subprocess
 import sys
+import time
 
 from gateway import (API, CONFIG, STATE, LOCK, Gateway, Refused, caller_id, digest,
-                     encode, locked, read, read_json, require)
+                     health_path, hostname, locked, read, read_json, require)
 
 ENV = {'PATH': '/usr/bin:/usr/sbin', 'LANG': 'C'}
 LIMIT = 32768
@@ -20,12 +24,14 @@ def forced(args):
     return caller_id(args[1])
 
 
-def run(args, data=None):
-    return subprocess.run(args, input=data or b'', capture_output=True,
-                          env=ENV, timeout=30, check=True).stdout
+def run(args):
+    subprocess.run(args, input=b'', capture_output=True, env=ENV, timeout=30, check=True)
 
 
 class Effects:
+    def __init__(self, context=None):
+        self.context = context
+
     def summary(self, names, refs):
         import health
         return health.summary(names, refs=refs)
@@ -53,21 +59,38 @@ class Effects:
 
     def probe(self, old, new):
         row = new or old
-        query = dict(hostname=row['hostname'], health_path=row['health_path'],
-                     private=row['kind'] == 'private', expected=digest(new) if new else None)
-        self.observe(query)
+        self.observe(dict(hostname=row['hostname'], health_path=row['health_path'],
+                          expected=digest(new) if new else None))
 
     def confirm(self, name, private, previous):
-        self.observe(dict(hostname=name, private=private, confirm=True,
-                          expected=digest(previous) if previous else None))
+        self.observe(dict(hostname=name, confirm=True, expected=digest(previous) if previous else None))
 
     def observe(self, query):
-        result = run(['ssh', '-F', '/etc/ce-edge/observer.conf', '-T',
-                      '-oBatchMode=yes', '-oIdentitiesOnly=yes', '-oIdentityAgent=none',
-                      '-oStrictHostKeyChecking=yes', '-oClearAllForwardings=yes',
-                      '-oForwardAgent=no', '-oForwardX11=no', '-oControlMaster=no',
-                      '-oControlPath=none', '-oConnectTimeout=5', 'observer'], encode(query))
-        require(result == b'ok\n', 'outside test failed')
+        name, expected = hostname(query['hostname']), query['expected']
+        confirm = query.get('confirm', False)
+        path = '/.well-known/gateway-configuration' if confirm else health_path(query['health_path'])
+        ctx = self.context or ssl.create_default_context()
+        # After reload the previous nginx workers can still answer briefly.
+        for attempt in range(4):
+            if attempt:
+                time.sleep(0.25)
+            try:
+                with socket.create_connection(('127.0.0.1', 443), timeout=5) as sock, \
+                        closing(ctx.wrap_socket(sock, server_hostname=name)) as tls:
+                    if expected is None:
+                        continue
+                    tls.sendall(f'GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n'.encode())
+                    with http.client.HTTPResponse(tls) as res:
+                        res.begin()
+                        healthy = res.status == 204 if confirm else 200 <= res.status < 300
+                        if healthy and res.getheader('X-Gateway-Route') == expected:
+                            return
+            except ssl.SSLError as exc:
+                if expected is None and getattr(exc, 'reason', None) == 'TLSV1_UNRECOGNIZED_NAME':
+                    return
+            except (OSError, http.client.HTTPException):
+                pass
+        raise Refused('gateway test failed')
 
     def sign(self, name, csr, check):
         import certificates
@@ -88,10 +111,8 @@ def exchange(args, stream):
             signal.alarm(0)
         require(len(raw) <= LIMIT)
         request = read_json(raw.decode('utf-8'))
-        if isinstance(request, dict) and request.get('op') == 'cert.sign':
-            # A long DNS order uses the TLS lock alone. No nginx or route writes.
-            result = gateway().request(caller, request)
-        elif isinstance(request, dict) and request.get('op') == 'edge.health' and request.get('params') == {}:
+        op = request.get('op') if isinstance(request, dict) else None
+        if op == 'cert.sign' or (op == 'edge.health' and request.get('params') == {}):
             result = gateway().request(caller, request, summary_lock=LOCK)
         else:
             with locked(LOCK):

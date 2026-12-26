@@ -1,14 +1,14 @@
 # ce-edge
 
-ce-edge lets a caller publish an expiring preview, manage a public site or connect a private hostname to a service. Each caller uses a restricted SSH key. The gateway checks the caller’s permissions, updates the route and asks a separate machine to verify the result. A failed check after a change triggers rollback.
+ce-edge lets a caller publish an expiring preview, manage a public site or connect a private hostname to a service. Each caller uses a restricted SSH key. The gateway checks permissions and tests public changes on its own HTTPS listener. If a change fails, the gateway restores the old files. After a successful set, the client opens the real address and can request an undo.
 
-The gateway runs on Linux with Python 3.11 or later and uses only the Python standard library. Public routes use nginx. A separate private listener accepts Tailscale TCP forwarding on the service host. The client, gateway and independent observer need their own configuration before the first route change. See [Authority](#authority) for setup and the [caller contract](CONTRACT.md) for JSON requests and responses.
+The gateway runs on Linux with Python 3.11 or later and uses only the Python standard library. Public routes use nginx. A separate private listener accepts Tailscale TCP forwarding on the service host. The client and gateway need their own configuration before the first route change. See [Authority](#authority) for setup and the [caller contract](CONTRACT.md) for JSON requests and responses.
 
 The [MIT-licensed source](LICENSE) includes no installer, enrolled callers, site data or credentials. To run the unit tests from the repository root, use `python3 -m unittest discover -s tests`. The [hosted workflow](.github/workflows/checks.yml) also exercises nginx, OpenSSL and sshd and checks the firewall rules in a separate network namespace. **Run the hosted scripts only on a disposable machine.** They create an account, install files and add a sudo rule on the runner.
 
 ## Caller contract
 
-Run `ce-edge list --json` first. Each entry gives the owner, target, visibility, health path, expiry in Unix seconds, certificate reference and DNS mode. `last_verified` gives the Unix time of the successful outside test at the last change, or null if unknown. Use `ce-edge health` for the [gateway summary](CONTRACT.md#edgehealth) and `ce-edge health NAME` for a fresh outside check of your own route. Every command accepts `--check` and `--json`. Output is always JSON. A check validates and describes the request without writing route state, contacting upstreams or ordering certificates. Route checks take the same nonblocking exclusive lock as writers and may create its empty runtime file.
+Run `ce-edge list --json` first. Each entry gives the owner, target, visibility, health path, expiry in Unix seconds, certificate reference and DNS mode. `last_verified` gives the Unix time of the last change-time verification, or null when unknown. Private routes can retain a historical timestamp after an upgrade. New private changes leave it null. Use `ce-edge health` for the [gateway summary](CONTRACT.md#edgehealth) and `ce-edge health NAME` for a fresh gateway check of your own public route. Every command accepts `--check` and `--json`. Output is always JSON. A check validates and describes the request without writing route state, contacting upstreams or ordering certificates. Route checks take the same nonblocking exclusive lock as writers and may create its empty runtime file.
 
 | Client | Wire operation | Extra parameters |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Run `ce-edge list --json` first. Each entry gives the owner, target, visibility,
 | `ce-edge remove web.example.com` | `route.remove` | |
 | `ce-edge undo web.example.com` | `route.undo` | |
 
-The client uses the pinned SSH alias `gateway` in `/etc/ce-edge/client.conf`. It supplies no remote command. Send one UTF-8 JSON object of at most 32 KiB and close stdin. Every operation except list and the gateway summary takes a lowercase `hostname` in `params`. Example request and response for an empty gateway
+The client uses the pinned SSH alias `gateway` in `/etc/ce-edge/client.conf`. Set explicit HostName, User, IdentityFile and UserKnownHostsFile with the verified host key. The client supplies no remote command. Send one UTF-8 JSON object of at most 32 KiB and close stdin. Every operation except list and the gateway summary takes a lowercase `hostname` in `params`. Example request and response for an empty gateway
 
 ```json
 {"api_version":"ce-edge/v1","op":"route.list","params":{},"check":true}
@@ -63,7 +63,7 @@ The complete name allocation in `/etc/ce-edge/grants.json` is checked before fir
 }
 ```
 
-A preview zone covers one free label below its suffix. Set up wildcard DNS and one wildcard certificate covering the zone, here in `/etc/ce-edge/certs/wildcard.example.com/`. Use a DNS name as the certificate folder identifier. Configure the observer once as shown below. The following example then needs no individual grant, certificate or observer entry.
+A preview zone covers one free label below its suffix. Set up wildcard DNS and one wildcard certificate covering the zone, here in `/etc/ce-edge/certs/wildcard.example.com/`. Use a DNS name as the certificate folder identifier. The following example then needs no individual grant or certificate.
 
 ```sh
 ce-edge preview open demo.preview.example.com --to 20001 --hours 2 --health-path /ready
@@ -83,20 +83,15 @@ The summary reads the installed numeric version from `/usr/local/lib/ce-edge/VER
 
 A fresh installation creates `/var/lib/ce-edge/routes.json` once with `{"schema":"ce-edge-routes/v1","routes":{},"previous":{}}` and never overwrites an existing list.
 
-`/var/lib/ce-edge/routes.json` holds the current routes and one previous entry per name. The hostname is also its stable ID. Under `/run/ce-preview-edge.lock`, the gateway checks the policy and managed files, tests a public upstream, asks the pinned observer to confirm the current binding or absence, saves the old bytes in `rollback.json`, replaces the registry and generated files, runs `nginx -t`, reloads and checks nginx, then tests from outside. Failure restores the files and reloads the old configuration. Before clearing the snapshot the observer verifies the restored public digest at the reserved `/.well-known/gateway-configuration` path, the fixed private TLS binding, or an explicit unknown-name alert for absence. This check is independent of application health. A failed restoration leaves the snapshot in place and blocks route work. The local `gateway-expire.timer` retries interrupted recovery before sweeping deadlines. If DNS cannot resolve an expired name, the sweep reports failure and continues with later entries. The HTTPS listener refuses expired previews even if the sweep fails. Undo preserves original deadlines. The registry allows 256 names including removed routes that can still be restored. A new name can reuse a removed preview’s slot after its deadline.
+`/var/lib/ce-edge/routes.json` holds the current routes and one previous entry per name. The hostname is also its stable ID. Under `/run/ce-preview-edge.lock`, the gateway checks policy and managed files. For public routes it checks any new upstream and confirms the current binding or absence on local nginx. It saves the old bytes in `rollback.json`, replaces the registry and generated files, runs `nginx -t`, reloads and checks nginx, then tests the public change. Public changes report `"tested": ["nginx", "gateway"]`. Private changes report `"tested": ["nginx"]` because the private listener runs on the service host.
 
-Use `gateway-map.conf` in nginx's HTTP context and `default.conf` only on a fresh listener without an existing default deny rule. The generated file is `/etc/nginx/conf.d/70-gateway.conf`. Reserve these names exclusively for this gateway. Public upstreams use HTTP at the exact granted address. Provision public certificates separately under `/etc/ce-edge/certs/NAME/{fullchain.pem,privkey.pem}`. No wildcard renewal, migration of existing vhosts or live traffic switch is performed by this tree.
+The gateway connects directly to `127.0.0.1:443` with the real hostname for SNI, certificate verification and HTTP Host. A new route must return a 2xx response at the health path and the exact route digest. A removal must produce a TLS unknown-name alert. A timeout or certificate error fails the check.
 
-For the independent probe, pin SSH alias `observer` in `/etc/ce-edge/observer.conf`. On both SSH aliases set explicit HostName, User, IdentityFile and UserKnownHostsFile with the verified host key. Use a restricted observer key forced to `/usr/bin/python3 -I /usr/local/lib/ce-edge/observer.py` on a separate host with public and tailnet reachability. Give that account its own protected `/etc/ce-edge/observer.json` (root-owned and readable by the observer) mapping each name to its approved health path, visibility and pinned listener addresses. For example
+On failure the gateway restores the files and reloads the old configuration. Before clearing the snapshot it confirms the restored public digest at `/.well-known/gateway-configuration` or the unknown-name alert for absence. Recovery needs neither application health nor public DNS. Failed recovery leaves the snapshot in place and blocks route work. The local `gateway-expire.timer` retries interrupted recovery before sweeping deadlines. The HTTPS listener refuses expired previews even if the sweep fails. Undo preserves original deadlines. The registry allows 256 names including removed routes that can still be restored. A new name can reuse a removed preview’s slot after its deadline.
 
-```json
-{
-  "web.example.com":{"health_path":"/ready","private":false,"addresses":["192.0.2.3"]},
-  "*.preview.example.com":{"private":false,"addresses":["192.0.2.3"]}
-}
-```
+Use `gateway-map.conf` in nginx's HTTP context and `default.conf` only on a fresh listener without an existing default deny rule. The generated file is `/etc/nginx/conf.d/70-gateway.conf`. Reserve these names exclusively for this gateway. Public upstreams use HTTP at the exact granted address. Provision public certificates separately under `/etc/ce-edge/certs/NAME/{fullchain.pem,privkey.pem}`. Rollback restores routing files only. Keep the previous certificate and key valid at their configured paths throughout a change. No wildcard renewal, migration of existing vhosts or live traffic switch is performed by this tree.
 
-An observer zone accepts exactly one label and a validated health path from the gateway. Exact entries override it and require their own fixed path. Observer zones confer no route ownership. Use the same fields for a private entry or zone, with `private` true and the actual Tailscale listener addresses in canonical form. Every connection must reach one of the pinned addresses, including removal checks. The probe requires trusted HTTPS and a successful response. Public routes must also return the new route digest. Private names must resolve to a Tailscale peer. Removal requires an explicit TLS unknown-name alert. Timeouts and certificate errors fail the change. A DNS change or cached response is insufficient evidence.
+**Serialize writes to each name through verification and any undo.** The list read and undo are separate requests. After adding or replacing a preview, site or private route, the client checks the real HTTPS address at the saved health path. Run it from a machine that can reach that address, including the tailnet for private names. For private routes the client checks the connected address against the Tailscale ranges before sending the health request. If verification fails, the client reads the list and requests one undo only if the entry still matches the set result. It exits with an error and reports the [undo outcome](CONTRACT.md#route-changes). Site undo still requires a separate approval.
 
 ## Private door and certificates
 
@@ -108,7 +103,7 @@ Each `/etc/ce-edge/door.d/*.json` describes a single host, for example
 {"name":"chat.example.com","certificate":"chat.example.com","socket":"/run/chat/web.sock"}
 ```
 
-The route writer needs an atomic, root-controlled view of this same drop-in directory on the service host. A separate host needs that integration before activating private routes. The observer must reach the changed listener during the transaction. Mount or transfer of private configuration is outside this build. Keep the TLS keys on the service host and separate the private listener from the public nginx bind.
+The gateway refuses a private addition or restoration if another drop-in already names that host. The route writer needs an atomic, root-controlled view of this same drop-in directory on the service host. A separate host needs that integration before activating private routes. Mount or transfer of private configuration is outside this build. Keep the TLS keys on the service host and separate the private listener from the public nginx bind.
 
 The grant's private names form the signing allowlist. Generate the key at the caller and send a signed P-256 CSR with an empty subject or the matching CN and only one DNS SAN. The signer uses lego 5 under `/run/ce-dev-tls.lock`, checks the configured resolvers with dig and verifies the resulting public key, exact name, trust and remaining validity with OpenSSL. Each name has its own order store and phase marker under `/var/lib/ce-edge/signer`. The requester receives the chain and handles renewal and installation of the matching pair. A check does no ordering.
 
