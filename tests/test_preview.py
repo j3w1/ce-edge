@@ -40,6 +40,13 @@ class Routes(unittest.TestCase):
     def publish(self, port=20000, **kw):
         return self.call('route.preview.set', target=f'192.0.2.1:{port}', ttl_hours=2, **kw)
 
+    def test_set_identifies_the_exact_entry_for_client_undo(self):
+        result = self.publish()
+        self.assertEqual(result['tested'], ['nginx', 'gateway'])
+        self.assertEqual(result['after'], self.edge.load()['routes'][WEB])
+        self.now += 1
+        self.assertNotEqual(result['after'], self.publish()['after'])
+
     def test_validate_before_write(self):
         for invalid in [True, 0, -1, 169, 2.0]:
             with self.assertRaises(Refused):
