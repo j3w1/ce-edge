@@ -4,6 +4,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -178,10 +180,62 @@ def exercise_failures(before):
                     Path('/run/active').touch()
             else:
                 assert result.returncode and 'injected failure' in result.stderr, (label, result.stderr)
-                if index <= steps.index('replace verified.json'):
-                    assert state() == before and not PENDING.exists(), label
+                assert state() == before and not PENDING.exists(), label
             undo(new, 'hand install', before)
             assert rpc('edge.health', hostname=KEEP)['tested'] is True
+
+
+def interrupt(step, label, mode='error'):
+    args = [] if step == 'install' else [NAME, TARGET]
+    proc = subprocess.run([*PY, ROOT / 'release_interrupt.py', new, mode, label, step, *args],
+                          capture_output=True, text=True)
+    print(step, proc.stdout.strip())
+    if mode == 'stop':
+        assert proc.returncode == 77, proc.stderr
+    else:
+        assert proc.returncode and 'injected failure' in proc.stderr, proc.stderr
+    guard()
+
+
+def trial_https():
+    ctx = ssl.create_default_context()
+    with socket.create_connection(('127.0.0.1', 443), timeout=5) as sock, \
+            ctx.wrap_socket(sock, server_hostname=NAME) as tls:
+        tls.sendall(f'GET / HTTP/1.0\r\nHost: {NAME}\r\n\r\n'.encode())
+        assert tls.recv(256).split()[1] == b'200'
+
+
+def numbered_failures(before, backup):
+    for step in ('install', 'switch-on'):
+        receipt = 'pending.json' if step == 'install' else 'verified.json'
+        for boundary in ('replace ', 'durable '):
+            if step == 'switch-on':
+                stage(new)
+            interrupt(step, boundary + receipt)
+            # Inspect automatic recovery before any manual intervention.
+            assert state() == before and not PENDING.exists()
+            assert VERIFIED.read_bytes() == backup
+
+    stage(new)
+    interrupt('switch-on', 'route.preview.set', 'stop')
+    trial_https()
+    stale = Path('/run/stale-nginx')
+    stale.touch()
+    result = script(new, 'undo', fail=True)
+    assert 'After undo:' not in result
+    assert json.loads(PENDING.read_bytes())['trial_name'] == NAME
+    assert (PENDING.parent / 'trial.json').exists()
+    assert VERIFIED.read_bytes() == backup
+    trial_https()
+    stale.unlink()
+    undo(new, previous, before)
+    try:
+        trial_https()
+    except ssl.SSLError as error:
+        assert error.reason == 'TLSV1_UNRECOGNIZED_NAME', error
+    else:
+        raise AssertionError('test listener survived recovery')
+    print('Undo kept recovery evidence until HTTPS rejected the test name')
 
 
 empty = state()
@@ -210,6 +264,7 @@ print('Hand update and recovery at every switch step passed')
 install(old)
 before = state()
 backup = VERIFIED.read_bytes()
+numbered_failures(before, backup)
 script(new, 'install')
 record = json.loads(PENDING.read_bytes())
 record['new']['VERSION'][1] = '0.0.0\n'
@@ -219,10 +274,22 @@ assert not PENDING.exists() and state() == before and VERIFIED.read_bytes() == b
 stage(new)
 script(new, 'switch-on', NAME, '127.0.0.1:20999', fail=True)
 assert not PENDING.exists() and state() == before and VERIFIED.read_bytes() == backup
+for boundary in ('replace pending.json', 'durable pending.json', 'replace verified.json', 'durable verified.json'):
+    install(new)
+    interrupt('try', boundary)
+    assert state() == before and not PENDING.exists() and not VERIFIED.exists()
 install(new)
 assert ROUTES.read_bytes() == original_routes
 assert rpc('route.list')['routes'][0]['expires_at'] == deadline
 assert rpc('edge.health', hostname=KEEP)['tested'] is True
+site = CONF / '20-added.conf'
+content = b'server { listen 80; server_name added.example.test; return 204; }\n'
+site.write_bytes(content)
+run('nginx', '-t')
+protected.append(site)
+baseline[str(site)] = hashlib.sha256(content).hexdigest()
 undo(new, previous, before)
+assert not VERIFIED.exists()
+print('Repeated undo preserved the site added after installation')
 print('Verified update from', previous, 'preserved preview deadline and undo passed')
 print('Foreign site checksums after', checksums(CONF.glob('10-*.conf')))

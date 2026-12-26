@@ -16,6 +16,8 @@ case "$*" in
     if [[ -e /root/enabled ]]; then echo UnitFileState=enabled; else echo UnitFileState=disabled; fi
     if [[ -e /run/active ]]; then echo ActiveState=active; else echo ActiveState=inactive; fi ;;
   'reload nginx')
+    # Simulate a successful reload request that leaves the old workers serving.
+    if [[ -e /run/stale-nginx ]]; then exit 0; fi
     # Wait for the current workers to retire after the asynchronous HUP.
     python3 -I -c '
 import os, pathlib, selectors, subprocess

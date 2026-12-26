@@ -5,11 +5,12 @@ from pathlib import Path
 import sys
 
 _, directory, mode, index, *args = sys.argv
+step = args.pop(0) if args and args[0] in ('install', 'try', 'switch-on') else 'switch-on'
 sys.path.insert(0, str(Path(directory) / 'scripts'))
 import release
 import gateway
 
-sys.argv = ['switch-on.py', *args]
+sys.argv = [step + '.py', *args]
 events = Path.cwd() / 'steps'
 steps = []
 
@@ -28,8 +29,9 @@ def after(label):
         return
     if mode == 'trace':
         events.write_text('\n'.join(steps))
-    elif len(steps) == int(index):
-        assert events.read_text().splitlines()[len(steps)-1] == label
+    elif (index == label and steps.count(label) == 1) or str(len(steps)) == index:
+        if index.isdecimal():
+            assert events.read_text().splitlines()[len(steps)-1] == label
         print('Forced', mode, 'after', index, label, flush=True)
         if mode == 'stop':
             os._exit(77)
@@ -53,6 +55,18 @@ wrap(release, 'sync', lambda path: 'fsync ' + str(path))
 wrap(gateway, 'atomic', lambda path, data: 'gateway write ' + path.name)
 wrap(gateway.Gateway, 'request', lambda edge, caller, req: req['op'])
 wrap(os, 'replace', lambda src, dst: 'replace ' + Path(dst).name)
+# Capture the directory sync inside atomic() as well as explicit sync() calls.
+fsync = os.fsync
+
+
+def sync_receipt(fd):
+    fsync(fd)
+    if (steps and steps[-1] in ('replace pending.json', 'replace verified.json')
+            and Path(f'/proc/self/fd/{fd}').resolve() == release.WORK):
+        after('durable ' + steps[-1].split()[1])
+
+
+os.fsync = sync_receipt
 # Include the gateway's nginx test, reload and active check even after re-import.
 import subprocess
 command = subprocess.run
@@ -66,4 +80,4 @@ def traced(args, **kwargs):
 
 
 subprocess.run = traced
-release.main('switch-on')
+release.main(step)
