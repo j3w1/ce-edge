@@ -238,6 +238,52 @@ class Client(unittest.TestCase):
     def success(self, result):
         return dict(api_version=API, ok=True, result=result)
 
+    def test_site_undo_plan_preserves_approval(self):
+        params = dict(target='192.0.2.2:8080')
+        plan = self.call('route.site.set', fixture.SITE, check=True, **params)
+        self.edge.permit.write_text(plan['approval'])
+        self.call('route.site.set', fixture.SITE, **params)
+        undo = self.call('route.undo', fixture.SITE, check=True)
+        reply = self.run_client(['undo', fixture.SITE, '--check'], self.success(undo))
+        self.assertEqual(reply, self.success(undo))
+        self.edge.permit.write_bytes(reply['result']['approval'].encode())
+        self.call('route.undo', fixture.SITE)
+        self.assertNotIn(fixture.SITE, self.edge.load()['routes'])
+
+    @patch('http.client.HTTPSConnection')
+    def test_private_set_rejects_public_peer_before_get(self, https):
+        target = '/run/tools/web.sock'
+        result = self.call('route.private.set', fixture.CHAT, 'tools', target=target)
+        listed = self.edge.request('tools', dict(api_version=API, op='route.list', params={}))
+        undo = self.call('route.undo', fixture.CHAT, 'tools')
+        https.return_value.sock.getpeername.return_value = ('192.0.2.1', 443)
+        https.return_value.getresponse.return_value.status = 200
+        reply = self.run_client(['name', 'add', fixture.CHAT, '--to', target],
+                                self.success(result), self.success(listed), self.success(undo))
+        https.return_value.request.assert_not_called()
+        self.assertFalse(reply['ok'])
+        self.assertEqual(reply['undo'], self.success(undo))
+
+    def test_private_set_and_restore_cannot_duplicate_unmanaged_name(self):
+        from gateway import encode
+        doors = self.base / 'door.d'
+        doors.mkdir()
+        self.edge.doors = doors
+        target = '/run/tools/web.sock'
+        self.call('route.private.set', fixture.CHAT, 'tools', target=target)
+        self.call('route.remove', fixture.CHAT, 'tools')
+        for name, socket in [(fixture.CHAT, target), ('second.example.com', '/run/second/web.sock')]:
+            (doors / (name + '.json')).write_bytes(encode(dict(name=name, certificate=name, socket=socket)))
+        original = {p: p.read_bytes() for p in doors.iterdir()}
+        registry = self.registry.read_bytes()
+        self.effects.reset_mock()
+        for op, params in [('route.private.set', dict(target=target)), ('route.undo', {})]:
+            with self.subTest(op=op), self.assertRaisesRegex(Refused, 'door drift'):
+                self.call(op, fixture.CHAT, 'tools', **params)
+        self.assertEqual(original, {p: p.read_bytes() for p in doors.iterdir()})
+        self.assertEqual(registry, self.registry.read_bytes())
+        self.assertFalse(self.effects.mock_calls)
+
     @patch('http.client.HTTPSConnection')
     def test_real_health_path_and_public_digest(self, https):
         from gateway import digest
@@ -270,6 +316,7 @@ class Client(unittest.TestCase):
                       ['undo', fixture.CHAT]]:
             self.run_client(other, self.success(result))
         https.assert_not_called()
+        https.return_value.sock.getpeername.return_value = ('100.64.0.2', 443)
         https.return_value.getresponse.return_value.status = 204
         self.assertTrue(self.run_client(argv, self.success(result))['ok'])
         https.assert_called_once_with(fixture.CHAT, timeout=5)
