@@ -22,7 +22,7 @@ Extract the verified archive in a new root-controlled directory. In its top-leve
 
 ### Install or update the gateway
 
-Prepare the [grants](#authority), certificates and [nginx listener](#changes-and-recovery) first. Use a running nginx with the connection map and default rejection already configured. Reserve an unused preview name and a reachable HTTP target granted to it. The test briefly exposes that target through the public listener. Set `NAME` and `TARGET` to those values. Run these commands as root from the verified package, stopping on any error.
+Prepare the [grants](#authority), certificates and [nginx listener](#changes-and-recovery) first. Use a running nginx with the connection map and default rejection already configured. Reserve an unused preview name and a reachable HTTP target granted to it. The listener must reject that name with an unknown-name TLS alert before the test. Check that no wildcard site answers for it. The test briefly exposes that target through the public listener. Set `NAME` and `TARGET` to those values. Run these commands as root from the verified package, stopping on any error.
 
 ```sh
 scripts/install.py
@@ -32,7 +32,14 @@ scripts/switch-on.py "$NAME" "$TARGET"
 
 Install stages the gateway files without changing the active program. Check verifies checksums, Python syntax and nginx configuration. Switch-on holds the route lock from backup through the final check. It updates the gateway program and expiry timer and runs `try.py` to open, test and remove the preview. The test reserves its name only in a copy of the registry, so it works even when all 256 live slots are taken. It leaves route history, deadlines, caller keys, SSH, the firewall, other sites, the client and the private listener alone.
 
-An activation failure triggers undo. After an interruption, even after reboot, run `scripts/undo.py` from the same package before retrying. It restores the previous installation and reports the resulting version. Repeating undo is safe. The previous installation remains available until the next successful update. To repeat the live test, run `scripts/try.py "$NAME" "$TARGET"`. A failed live test also triggers undo.
+To repeat the live test, run `scripts/try.py "$NAME" "$TARGET"`. A failed activation or live test triggers undo.
+
+### Undo an installation
+
+After an interruption, even after reboot, run `scripts/undo.py` as root from the same verified package before retrying. It restores the previous installation, including file groups and permissions, and reports the resulting version. Repeating undo is safe. The previous installation remains available until the next successful update.
+
+- If a normal route change was interrupted, undo names the affected route and lists current routes. Run `python3 -I expire.py` as root from the verified package to recover the write and sweep expired previews, even if the timer is stopped. Then retry `scripts/undo.py`. Undo handles the installer's own interrupted test directly.
+- If removing the last gateway would leave live routes unmanaged, undo lists their names and keeps the gateway, timer and recovery records. This also applies after a failed repeat test. Run `ce-edge list --json` on the client. Have each owner review and remove their routes with `ce-edge remove NAME`, following the site approval procedure where required. Then retry `scripts/undo.py`.
 
 During an update the pending record keeps the previous receipt until the new one is durable. If the trial is interrupted, undo checks that the HTTPS listener rejects the test name before clearing that record. If the listener still answers, correct the reload problem and run undo again. Leave the recovery files in place. Undo preserves unrelated sites added or edited since installation.
 
@@ -79,7 +86,7 @@ Append the caller's public key. Give that account only the matching literal sudo
 gateway-team ALL=(root) NOPASSWD: /usr/local/bin/ce-edge-rpc --caller team
 ```
 
-Keep the executable `forced` and Python modules under `/usr/local/lib/ce-edge`, and `ce-edge-rpc` in `/usr/local/bin`. Switch-on creates the program directory with mode 0755 even under umask 077. Updates preserve existing directory permissions, so make sure the caller can traverse the directory to run `forced`. All program, configuration and state paths including parent directories must be root-controlled and unwritable by callers. Keep `/var/lib/ce-edge` mode 0700. Use root-owned regular files. Do not reuse a general administration key.
+Keep the executable `forced` and Python modules under `/usr/local/lib/ce-edge`, and `ce-edge-rpc` in `/usr/local/bin`. Switch-on requests mode 0755 for a new program directory even under umask 077. Inherited access control lists can restrict access. Updates preserve existing directory permissions. On both fresh installs and updates, verify that the caller can traverse the directory to run `forced`. All program, configuration and state paths including parent directories must be root-controlled and unwritable by callers. Keep `/var/lib/ce-edge` mode 0700. Use root-owned regular files. Do not reuse a general administration key.
 
 The complete name allocation in `/etc/ce-edge/grants.json` is checked before first use, replacement, signing, removal and undo. Give each destination to its intended caller only. Reserve names managed elsewhere with an ownerless exact entry. Each preview port must resolve uniquely in the grant. For example
 
