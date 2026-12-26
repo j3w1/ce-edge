@@ -1,4 +1,6 @@
 import socket
+import ssl
+import rpc
 import unittest
 
 import door
@@ -112,7 +114,7 @@ class Network(unittest.TestCase):
                 with self.assertRaisesRegex(Refused, 'mismatch'):
                     certificates.sign('b.example.com', 'csr', False)
 
-    def test_unknown_sni_alert_reaches_observer(self):
+    def test_unknown_sni_alert_flushes(self):
         import asyncio
         import ssl
         from unittest.mock import AsyncMock
@@ -165,35 +167,36 @@ class Network(unittest.TestCase):
             stop.assert_called_once()
             self.assertEqual(start.call_args.kwargs['env']['LEGO_DNS_RESOLVERS'], '192.0.2.1:53')
 
-    def test_probe_rejects_wrong_visibility_and_timeout(self):
-        from unittest.mock import patch, Mock
-        import observer
-        query = dict(hostname='a.example.com', expected=None, private=True, health_path='/ready')
-        allowed = {'a.example.com': dict(private=True, health_path='/ready')}
-        with patch('socket.create_connection') as connect:
-            connect.return_value.__enter__.return_value.getpeername.return_value = ('192.0.2.1', 443)
-            with self.assertRaises(Refused):
-                observer.probe(query, allowed, Mock())
+    def test_probe_rejects_timeout_and_non_unrecognized_tls_error(self):
+        from unittest.mock import patch, MagicMock
+        query = dict(hostname='a.example.com', expected=None, health_path='/ready')
+        ctx = MagicMock()
+        failure = ssl.SSLError()
+        failure.reason = 'CERTIFICATE_VERIFY_FAILED'
+        with patch('socket.create_connection') as connect, patch('time.sleep'):
+            ctx.wrap_socket.side_effect = failure
+            with self.assertRaisesRegex(Refused, 'gateway test failed'):
+                rpc.Effects(context=ctx).observe(query)
             connect.side_effect = TimeoutError
-            with self.assertRaises(TimeoutError):
-                observer.probe(query, allowed, Mock())
+            with self.assertRaisesRegex(Refused, 'gateway test failed'):
+                rpc.Effects(context=ctx).observe(query)
 
-    def test_pin_connected_address_for_add_and_remove(self):
-        from unittest.mock import patch, Mock
-        import observer
+    def test_gateway_probe_connects_to_local_listener_only(self):
+        from unittest.mock import MagicMock, patch
         name = 'a.example.com'
-        for private, correct, wrong in [(True, str(door.TAILNET[0][5]), str(door.TAILNET[0][6])),
-                                        (False, '192.0.2.1', '192.0.2.2')]:
-            policy = {name: dict(private=private, health_path='/', addresses=[correct])}
-            for expected in [None, 'abc']:
-                query = dict(hostname=name, expected=expected, private=private, health_path='/')
-                with patch('socket.create_connection') as connect:
-                    ctx = Mock()
-                    connect.return_value.__enter__.return_value.getpeername.return_value = (wrong, 443)
-                    with self.assertRaises(Refused):
-                        observer.probe(query, policy, ctx)
-                    connect.assert_called_once()
-                    ctx.wrap_socket.assert_not_called()
+        alert = ssl.SSLError()
+        alert.reason = 'TLSV1_UNRECOGNIZED_NAME'
+        for expected in ['abc', None]:
+            ctx = MagicMock()
+            with patch('socket.create_connection') as connect, patch('http.client.HTTPResponse') as response:
+                reply = response.return_value.__enter__.return_value
+                reply.status, reply.getheader.return_value = 200, 'abc'
+                if expected is None:
+                    ctx.wrap_socket.side_effect = alert
+                rpc.Effects(context=ctx).observe(dict(hostname=name, expected=expected, health_path='/'))
+                connect.assert_called_once_with(('127.0.0.1', 443), timeout=5)
+                ctx.wrap_socket.assert_called_once_with(connect.return_value.__enter__.return_value,
+                                                       server_hostname=name)
 
     def test_private_reload_retries_failed_host_without_stamp_change(self):
         import asyncio
@@ -268,20 +271,17 @@ class Network(unittest.TestCase):
                 self.assertEqual(children[0].returncode, 0)
 
     def test_rollback_proof_is_bound_to_saved_digest(self):
-        import observer
         from unittest.mock import patch, MagicMock
-        policy = {'a.example.com': dict(private=False, health_path='/broken', addresses=['192.0.2.1'])}
         query = dict(hostname='a.example.com', private=False, confirm=True, expected='restored')
         ctx = MagicMock()
-        with patch('socket.create_connection') as connect, patch('http.client.HTTPResponse') as response:
-            connect.return_value.__enter__.return_value.getpeername.return_value = ('192.0.2.1', 443)
+        with patch('socket.create_connection'), patch('http.client.HTTPResponse') as response, patch('time.sleep'):
             reply = response.return_value.__enter__.return_value
             reply.status = 204
             reply.getheader.return_value = 'stale'
             with self.assertRaises(Refused):
-                observer.probe(query, policy, ctx)
+                rpc.Effects(context=ctx).observe(query)
             reply.getheader.return_value = 'restored'
-            observer.probe(query, policy, ctx)
+            rpc.Effects(context=ctx).observe(query)
             self.assertIn(b'GET /.well-known/gateway-configuration ', ctx.wrap_socket.return_value.sendall.call_args.args[0])
 
 

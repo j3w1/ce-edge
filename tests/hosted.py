@@ -1,21 +1,23 @@
 """Only in the disposable hosted network namespace. Real nginx, TLS, and OpenSSL."""
 import asyncio
 import base64
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import runpy
 import socket
 import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import certificates
 import door
 import gateway
-import observer
 import rpc
 
 WEB = 'web.example.com'
@@ -36,10 +38,11 @@ def request(folder, name, extra='', *, curve='P-256', subject=None, extensions=(
 
 
 class Upstream(BaseHTTPRequestHandler):
+    available = True
+
     def do_GET(self):
-        # Both preflight checks succeed. Only the second route fails behind nginx.
         broken = self.server.server_port == 20001 and self.headers.get('X-Forwarded-Proto')
-        self.send_response(503 if broken else 200)
+        self.send_response(503 if broken or not self.available else 200)
         self.end_headers()
         self.wfile.write(b'upstream')
 
@@ -47,16 +50,13 @@ class Upstream(BaseHTTPRequestHandler):
 class Live(rpc.Effects):
     def __init__(self, config, ctx):
         self.args = ['nginx', '-c', str(config)]
-        self.ctx = ctx
+        super().__init__(context=ctx)
         self.reloads = 0
 
     def reload(self):
         run(*self.args, '-t')
         run(*self.args, '-s', 'reload')
         self.reloads += 1
-
-    def observe(self, query):
-        observer.verify(query, {WEB: dict(health_path='/', private=False, addresses=['127.0.0.1'])}, self.ctx)
 
 
 class Hosted(unittest.TestCase):
@@ -153,7 +153,7 @@ class Hosted(unittest.TestCase):
                 certificates.sign(WEB, damaged, False)
             order.assert_not_called()
 
-    def test_outside_rollback(self):
+    def test_gateway_and_client_rollback(self):
         conf = self.root / 'conf'
         conf.mkdir()
         config = self.root / 'nginx.conf'
@@ -172,31 +172,114 @@ http {{
             server = self.enterContext(ThreadingHTTPServer(('127.0.0.1', port), Upstream))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.addCleanup(server.shutdown)
+        unmanaged = conf / '10-unmanaged.conf'
+        unmanaged.write_text(f'''server {{
+    listen 443 ssl;
+    server_name {SECOND};
+    ssl_certificate {self.root / SECOND}/fullchain.pem;
+    ssl_certificate_key {self.root / SECOND}/privkey.pem;
+    return 200 "unmanaged";
+}}
+''')
+        site = unmanaged.read_bytes(), unmanaged.stat().st_ino
         run(*live.args)
         self.addCleanup(run, *live.args, '-s', 'quit')
         targets = ['127.0.0.1:20000', '127.0.0.1:20001']
-        grants = {WEB: dict(owner='team', kind='preview', targets=targets, health_path='/')}
-        edge = gateway.Gateway(self.root, conf, grants, live, certs=self.root)
+        grants = {WEB: dict(owner='team', kind='preview', targets=targets, health_path='/ready')}
+        now = int(time.time())
+        edge = gateway.Gateway(self.root, conf, grants, live, clock=lambda: now, certs=self.root)
         edge.registry.write_bytes(b'{"schema":"ce-edge-routes/v1","routes":{},"previous":{}}\n')
 
-        def publish(target):
+        def publish(target, hours=1):
             return edge.request('team', dict(api_version=gateway.API, op='route.preview.set',
-                                              params=dict(hostname=WEB, ttl_hours=1, target=target)))
+                                              params=dict(hostname=WEB, ttl_hours=hours, target=target)))
 
-        resolve = socket.getaddrinfo
-        self.enterContext(patch('socket.getaddrinfo', lambda host, *args:
-                               resolve('127.0.0.1' if host == WEB else host, *args)))
         publish(targets[0])
         with socket.create_connection(('127.0.0.1', 443), timeout=5) as sock:
             with self.assertRaises(ssl.SSLError) as rejected:
                 self.ctx.wrap_socket(sock, server_hostname='unknown.example.com')
             self.assertIn('UNRECOGNIZED_NAME', rejected.exception.reason)
         original = edge.registry.read_bytes(), edge.conf.read_bytes()
-        with self.assertRaises(gateway.Refused):
+        row = edge.load()['routes'][WEB]
+
+        def restored():
+            self.assertEqual(original, (edge.registry.read_bytes(), edge.conf.read_bytes()))
+            self.assertEqual(site, (unmanaged.read_bytes(), unmanaged.stat().st_ino))
+            self.assertFalse(edge.pending.exists())
+            self.assertEqual(row, edge.load()['routes'][WEB])
+            live.probe(row, row)
+            with socket.create_connection(('127.0.0.1', 443), timeout=5) as sock:
+                with self.ctx.wrap_socket(sock, server_hostname=SECOND) as tls:
+                    tls.sendall(f'GET / HTTP/1.1\r\nHost: {SECOND}\r\nConnection: close\r\n\r\n'.encode())
+                    with http.client.HTTPResponse(tls) as response:
+                        response.begin()
+                        self.assertEqual(response.read(), b'unmanaged')
+
+        with self.assertRaisesRegex(gateway.Refused, 'gateway test failed'):
             publish(targets[1])
         self.assertEqual(live.reloads, 3)
-        self.assertEqual(original, (edge.registry.read_bytes(), edge.conf.read_bytes()))
-        row = edge.load()['routes'][WEB]
-        live.probe(row, row)
+        restored()
+
+        with patch.object(Upstream, 'available', False), self.assertRaisesRegex(gateway.Refused, 'upstream'):
+            publish(targets[0], 2)
+        restored()
+
+        write = gateway.atomic
+        for step, error in [('snapshot', OSError), ('partial write', OSError),
+                            ('nginx -t', subprocess.CalledProcessError), ('reload', OSError),
+                            ('certificate', gateway.Refused), ('verification write', OSError)]:
+            def inject(path, data):
+                if step == 'snapshot' and path == edge.pending and data:
+                    raise OSError(step)
+                if step == 'verification write' and path == edge.registry and data != original[0] and b'verified_at' in data:
+                    raise OSError(step)
+                if path == edge.conf and data != original[1]:
+                    if step == 'partial write':
+                        self.assertNotEqual(edge.registry.read_bytes(), original[0])
+                        raise OSError(step)
+                    if step in ('nginx -t', 'certificate'):
+                        folder = 'missing' if step == 'nginx -t' else SECOND
+                        data = data.replace(f'/{WEB}/'.encode(), f'/{folder}/'.encode())
+                write(path, data)
+
+            def reload():
+                if step == 'reload' and edge.conf.read_bytes() != original[1]:
+                    run(*live.args, '-t')
+                    raise OSError(step)
+                Live.reload(live)
+
+            with self.subTest(step=step):
+                with patch.object(gateway, 'atomic', inject), patch.object(live, 'reload', reload), \
+                        self.assertRaises(error) as failed:
+                    publish(targets[0], 2)
+                if step == 'certificate':
+                    self.assertEqual(str(failed.exception), 'gateway test failed')
+                restored()
+
+        # Seed the same one-step history that undo will leave behind.
+        publish(targets[0], 2)
+        publish(targets[0])
+        original = edge.registry.read_bytes(), edge.conf.read_bytes()
+        operations = []
+
+        def transport(request):
+            operations.append(request['op'])
+            result = edge.request('team', request)
+            if request['op'].endswith('.set'):
+                self.assertEqual(result['tested'], ['nginx', 'gateway'])
+            return dict(api_version=gateway.API, ok=True, result=result)
+
+        # Only loopback exists here. The real hostname cannot be reached.
+        client = runpy.run_path('ce-edge')
+        with patch('http.client.HTTPSConnection', wraps=http.client.HTTPSConnection) as https:
+            failure = client['run'](['preview', 'open', WEB, '--to', '20000', '--hours', '2'], transport)
+            https.assert_called_once_with(WEB, timeout=5)
+        self.assertFalse(failure['ok'])
+        self.assertEqual(failure['error'], 'real address check failed')
+        self.assertTrue(failure['undo']['ok'])
+        self.assertEqual(failure['undo']['result']['changed'], WEB)
+        self.assertEqual(operations, ['route.preview.set', 'route.list', 'route.undo'])
+        restored()
         edge.request('team', dict(api_version=gateway.API, op='route.remove', params=dict(hostname=WEB)))
         self.assertFalse(edge.conf.exists())
+        self.assertEqual(site, (unmanaged.read_bytes(), unmanaged.stat().st_ino))

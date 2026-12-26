@@ -46,7 +46,13 @@ A successful reply has `api_version`, `ok: true` and a `result` object. A refusa
 
 All six route changes use the same result shapes. With `check:true` the result has `operation` (the requested op), `before` and `after` (route objects, null for absence), and `undo` (the string `route.undo`). A site plan also returns `approval`, an opaque JSON string including a final newline. Only a trusted local operator may store the decoded bytes in the one-use approval file after the owner's tap, as specified in [Authority](README.md#authority). This applies to adding, replacing, removing and undoing a site. A check never grants permission. Even a failed attempt may consume approval.
 
-On apply, `changed` is the hostname, `tested` is `["nginx","outside"]` and `undo` is `"route.undo"`. The gateway refuses duplicate active targets and unchanged entries. Before any write the pinned observer must confirm the current binding or explicitly confirm absence. An unresolved name fails this check without consuming approval or creating a rollback snapshot. The gateway then saves the old registry and files, writes the projections, validates and reloads nginx and requires independent readback. Failure triggers restoration. An unavailable observer cannot prove that a deleted route is gone. Use `route.list` for the final stored values, especially expiry.
+On apply, `changed` is the hostname, `after` is the exact saved entry or null for absence, and `undo` is `"route.undo"`. Public changes report `"tested": ["nginx", "gateway"]`. Private changes report `"tested": ["nginx"]` because their listener runs on the service host. The gateway refuses duplicate active targets and unchanged entries.
+
+The gateway checks the current public binding or absence locally, saves the old registry and files, writes the projections, validates and reloads nginx and tests the public change on its own HTTPS listener. It verifies the certificate for the real name, the health response and the route digest. Removal requires an explicit TLS unknown-name alert. Failure triggers restoration and local confirmation of the old public binding or absence.
+
+After a confirmed set, the reference client opens the real HTTPS hostname at `after.health_path`. It requires a trusted certificate, a 2xx response and, for public routes, the matching `X-Gateway-Route` digest. The digest is lowercase SHA-256 hex of the route encoded as compact JSON with sorted keys and a final newline.
+
+If that check fails, the client reads `route.list`. Only an exact match with `after`, including expiry, allows one `route.undo` attempt. Serialize writers for each name because the list and undo are separate requests. Site undo still needs its own approval. The client exits nonzero with `ok: false`, `error: "real address check failed"` and `undo` holding the undo reply or null if skipped. An unknown outcome requires reconciliation. No automatic undo follows a check, removal, undo, refusal or unclear set result.
 
 ## Operations
 
@@ -54,7 +60,7 @@ Each pair of lines below gives a request and its answer. The examples are indepe
 
 ### route.list
 
-Send empty `params`. With either check value, `routes` is an unordered array of all active registry entries, including any expired preview awaiting cleanup. `last_verified` maps each hostname to Unix seconds at its last successful change or null when unknown. It does not track later health checks. An empty registry returns `{"routes":[],"last_verified":{}}`.
+Send empty `params`. With either check value, `routes` is an unordered array of all active registry entries, including any expired preview awaiting cleanup. `last_verified` maps each hostname to Unix seconds at its last verified change or null when untested or unknown. New private changes leave it null. It does not track later health checks. An empty registry returns `{"routes":[],"last_verified":{}}`.
 
 ```jsonl
 {"api_version":"ce-edge/v1","op":"route.list","params":{}}
@@ -69,7 +75,7 @@ On both check and apply, `health_path` is optional. Send the validated manifest 
 
 ```jsonl
 {"api_version":"ce-edge/v1","op":"route.preview.set","params":{"hostname":"web.example.com","target":"192.0.2.1:20000","ttl_hours":2,"health_path":"/ready"}}
-{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"web.example.com","tested":["nginx","outside"],"undo":"route.undo"}}
+{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"web.example.com","tested":["nginx","gateway"],"undo":"route.undo","after":{"id":"web.example.com","hostname":"web.example.com","owner":"team","kind":"preview","visibility":"public","target":"192.0.2.1:20000","health_path":"/ready","expires_at":1800007200,"certificate":"web.example.com","dns":{"mode":"external"}}}}
 ```
 
 ### route.preview.close
@@ -78,7 +84,7 @@ Send only `hostname`. Removes an existing preview. An absent entry is an error.
 
 ```jsonl
 {"api_version":"ce-edge/v1","op":"route.preview.close","params":{"hostname":"web.example.com"}}
-{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"web.example.com","tested":["nginx","outside"],"undo":"route.undo"}}
+{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"web.example.com","tested":["nginx","gateway"],"undo":"route.undo","after":null}}
 ```
 
 ### route.site.set
@@ -87,7 +93,7 @@ Send `hostname` and `target` as an exact granted IPv4:port string, port 1–6553
 
 ```jsonl
 {"api_version":"ce-edge/v1","op":"route.site.set","params":{"hostname":"site.example.com","target":"192.0.2.2:8080"}}
-{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"site.example.com","tested":["nginx","outside"],"undo":"route.undo"}}
+{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"site.example.com","tested":["nginx","gateway"],"undo":"route.undo","after":{"id":"site.example.com","hostname":"site.example.com","owner":"team","kind":"site","visibility":"public","target":"192.0.2.2:8080","health_path":"/","expires_at":null,"certificate":"site.example.com","dns":{"mode":"external"}}}}
 ```
 
 ### route.private.set
@@ -105,7 +111,7 @@ Send only `hostname`. Removes an existing route of any kind. Use the preview-spe
 
 ```jsonl
 {"api_version":"ce-edge/v1","op":"route.remove","params":{"hostname":"chat.example.com"}}
-{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"chat.example.com","tested":["nginx","outside"],"undo":"route.undo"}}
+{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"chat.example.com","tested":["nginx"],"undo":"route.undo","after":null}}
 ```
 
 ### route.undo
@@ -114,7 +120,7 @@ Send only `hostname`. Restores the previous value or absence for that name, subj
 
 ```jsonl
 {"api_version":"ce-edge/v1","op":"route.undo","params":{"hostname":"web.example.com"}}
-{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"web.example.com","tested":["nginx","outside"],"undo":"route.undo"}}
+{"api_version":"ce-edge/v1","ok":true,"result":{"changed":"web.example.com","tested":["nginx","gateway"],"undo":"route.undo","after":null}}
 ```
 
 ### edge.health
@@ -136,7 +142,7 @@ Send empty `params` for a read-only gateway summary. This form is available to e
 {"api_version":"ce-edge/v1","ok":true,"result":{"version":"1.2.3","nginx_running":true,"nginx_config_valid":true,"certificates":[{"hostname":"web.example.com","expires_at":1893456000}],"wildcard_expires_at":1893456000,"renewal":{"active":true,"last_success":1800000000},"expiry":{"active":false,"last_success":1800000000},"firewall_loaded":false,"kernel_restart_pending":true}}
 ```
 
-For an existing owned route send only `hostname`. Returns `route` and a boolean `tested`. A successful live outside probe gives true. With `check:true` the result says false. This is a per-name check.
+For an existing owned route send only `hostname`. Returns `route` and a boolean `tested`. A successful live gateway probe gives true. Private routes and `check:true` return false. This is a per-name check.
 
 ```jsonl
 {"api_version":"ce-edge/v1","op":"edge.health","params":{"hostname":"web.example.com"}}
@@ -171,5 +177,5 @@ The error string is diagnostic text. There are no numeric status codes or retry 
 | `no route`, `no prior route`, `no change`, `expired`, `destination already in use` | Read back the list and reconcile the requested state |
 | `busy`, `interrupted`, `operation failed` | Reconcile before retry. Invalid JSON, failed subprocesses and transport errors inside the gateway can produce the generic failure |
 | `nginx drift`, `door drift`, `route outside policy`, `rollback pending` | Stop route changes and request operator inspection. Recovery belongs to the gateway |
-| `upstream failed`, `outside test failed` | Inspect the target and outside path, then read back the previous state |
+| `upstream failed`, `gateway test failed` | Inspect the target and local HTTPS listener, then read back the previous state |
 | `invalid CSR`, `one matching SAN required`, `P-256 required`, `order failed`, `certificate check failed`, `no fresh certificate` | Never install a partial reply. Diagnose the request or signing outcome before another order |

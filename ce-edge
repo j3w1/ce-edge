@@ -1,38 +1,39 @@
 #!/usr/bin/python3 -I
-"""Send one request using a locally pinned SSH destination."""
+"""Apply through pinned SSH and verify new routes from the caller."""
 import argparse
+import hashlib
+import http.client
 import json
 import subprocess
 import sys
 
+API = 'ce-edge/v1'
 OPS = {
     'preview open': 'route.preview.set', 'preview close': 'route.preview.close',
     'site add': 'route.site.set', 'name add': 'route.private.set',
     'list': 'route.list', 'health': 'edge.health', 'remove': 'route.remove',
     'undo': 'route.undo', 'certificate': 'cert.sign',
 }
+SSH = ['/usr/bin/ssh', '-F', '/etc/ce-edge/client.conf', '-T',
+       '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oIdentitiesOnly=yes',
+       '-oIdentityAgent=none', '-oForwardAgent=no', '-oForwardX11=no',
+       '-oClearAllForwardings=yes', '-oControlPath=none', 'gateway']
 
 
 def request(argv):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=sorted({key.split()[0] for key in OPS}))
-    parser.add_argument('words', nargs='*')
+    parser.add_argument('words', nargs='+')
     parser.add_argument('--to')
     parser.add_argument('--hours', type=int)
     parser.add_argument('--health-path')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--json', action='store_true', help='JSON is also the default output')
     args = parser.parse_args(argv)
-    words = [args.action, *args.words]
-    params = {}
-    if args.action != 'list' and (args.action != 'health' or args.words):
-        if not args.words:
-            parser.error('expected name')
-        params['hostname'] = words.pop()
-    key = ' '.join(words)
+    params = {} if args.words[0] == 'list' or args.words == ['health'] else {'hostname': args.words.pop()}
+    key = ' '.join(args.words)
     if key not in OPS or (args.to is not None) != key.endswith((' open', ' add')):
         parser.error('check command and destination')
-    if args.to:
+    if args.to is not None:
         params['target'] = args.to
     if key == 'preview open':
         params['ttl_hours'] = args.hours if args.hours is not None else 24
@@ -42,18 +43,66 @@ def request(argv):
         parser.error('--hours and --health-path apply only to previews')
     if key == 'certificate':
         params['csr'] = sys.stdin.read(8193)
-    return dict(api_version='ce-edge/v1', op=OPS[key], params=params, check=args.check)
+    return dict(api_version=API, op=OPS[key], params=params, check=args.check)
+
+
+def send(payload):
+    def unique(pairs):
+        if len(values := dict(pairs)) != len(pairs):
+            raise ValueError
+        return values
+    try:
+        reply = subprocess.run(SSH, input=json.dumps(payload).encode(),
+                               stdout=subprocess.PIPE, check=True, timeout=7300)
+        result = json.loads(reply.stdout, object_pairs_hook=unique)
+        if result['api_version'] == API and type(result['ok']) is bool:
+            if result['ok'] and payload['op'] == 'route.undo' and result['result']['changed'] != payload['params']['hostname']:
+                raise ValueError
+            return result
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        pass
+    return dict(api_version=API, ok=False, error='unknown outcome')
+
+
+def run(argv, transport=send):
+    req = request(argv)
+    reply = transport(req)
+    if req['check'] or not req['op'].endswith('.set') or not reply['ok']:
+        return reply
+    params, kind = req['params'], req['op'].split('.')[1]
+    name, target = params['hostname'], params['target']
+    tested = ['nginx'] if kind == 'private' else ['nginx', 'gateway']
+    result = reply['result']
+    row = result['after']
+    if (result['changed'] != name or result['undo'] != 'route.undo' or result['tested'] != tested
+            or row['hostname'] != name or row['id'] != name or row['kind'] != kind
+            or not (row['target'] == target or kind == 'preview' and row['target'].split(':')[-1] == target)
+            or not row['health_path'].startswith('/')
+            or 'health_path' in params and row['health_path'] != params['health_path']):
+        raise ValueError
+    client = http.client.HTTPSConnection(name, timeout=5)
+    try:
+        client.request('GET', row['health_path'])
+        response = client.getresponse()
+        raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+        if 200 <= response.status < 300 and (kind == 'private' or
+                response.getheader('X-Gateway-Route') == hashlib.sha256(raw).hexdigest()):
+            return reply
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        client.close()
+    failure = dict(api_version=API, ok=False, error='real address check failed', undo=None)
+    listed = transport(dict(api_version=API, op='route.list', params={}))
+    if listed['ok'] and [r for r in listed['result']['routes'] if r['hostname'] == name] == [row]:
+        failure['undo'] = transport(dict(api_version=API, op='route.undo', params=dict(hostname=name)))
+    return failure
 
 
 if __name__ == '__main__':
-    data = json.dumps(request(sys.argv[1:])).encode()
-    reply = subprocess.run(['/usr/bin/ssh', '-F', '/etc/ce-edge/client.conf', '-T',
-                            '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oIdentitiesOnly=yes',
-                            '-oIdentityAgent=none', '-oForwardAgent=no', '-oForwardX11=no',
-                            '-oClearAllForwardings=yes', '-oControlPath=none', 'gateway'],
-                           input=data, stdout=subprocess.PIPE, check=True, timeout=7300)
-    result = json.loads(reply.stdout)
-    if result.get('api_version') != 'ce-edge/v1' or type(result.get('ok')) is not bool:
-        sys.exit('invalid reply')
+    try:
+        result = run(sys.argv[1:])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        result = dict(api_version=API, ok=False, error='unclear reply')
     print(json.dumps(result))
     sys.exit(0 if result['ok'] else 1)
