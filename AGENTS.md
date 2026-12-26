@@ -26,8 +26,4 @@ Run all tests and checks on GitHub Actions (`.github/workflows/checks.yml`), not
 
 ## Commit credit
 
-Name only the agents that actually wrote part of the change, and keep those lines in the squash commit message on `main`:
-
-- Claude: `Co-Authored-By: Claude <model> <noreply@anthropic.com>` (as currently used).
-- Codex: `Co-authored-by: Codex <noreply@openai.com>`.
-- Antigravity: `Assisted-by: Antigravity (<model>)` (for example `Assisted-by: Antigravity (Gemini 4 Neon)`), naming the model actually used and without an email address, so it cannot match a stranger's account.
+A commit names the agents that really wrote part of it. Claude: `Co-Authored-By` with its `noreply@anthropic.com` address. Codex: `Co-authored-by: Codex <noreply@openai.com>`. Antigravity: `Assisted-by: Antigravity (<model>)`, without an address. Keep these lines in the squash text.
