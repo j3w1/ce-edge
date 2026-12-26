@@ -1,0 +1,100 @@
+name: Cut release
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency: ce-edge-release
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+      version: ${{ steps.pick.outputs.version }}
+      digest: ${{ steps.build.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/build-release.py select
+      - id: build
+        env:
+          SHA: ${{ steps.pick.outputs.sha }}
+          VERSION: ${{ steps.pick.outputs.version }}
+          PREV: ${{ steps.pick.outputs.previous }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 tools/build-release.py "$SHA" "$VERSION"
+          file="ce-edge-$VERSION.tar.gz"
+          echo "digest=$(sha256sum "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          if [[ -n "$PREV" ]]; then
+            old="ce-edge-$PREV.tar.gz"
+            gh release download "v$PREV" -p "$old"
+            gh attestation verify "$old" --repo "$GITHUB_REPOSITORY" --source-ref refs/heads/main \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/cut-release.yml" --deny-self-hosted-runners
+            test "$(tar xOf "$old" "ce-edge-$PREV/COMMIT")" = "$(git rev-parse "v$PREV^{commit}")"
+          fi
+      - name: Exercise fresh install, update and recovery
+        env:
+          VERSION: ${{ steps.pick.outputs.version }}
+          PREV: ${{ steps.pick.outputs.previous }}
+          SHA: ${{ steps.pick.outputs.sha }}
+        run: bash tests/release-trial.sh "$SHA" "$VERSION" "$PREV"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ce-edge-${{ steps.pick.outputs.version }}.tar.gz
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ needs.build.outputs.sha }}
+      TAG: v${{ needs.build.outputs.version }}
+      FILE: ce-edge-${{ needs.build.outputs.version }}.tar.gz
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+      - run: echo "$DIGEST  $FILE" | sha256sum -c -
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: ${{ env.FILE }}
+      - name: Reserve a new tag and publish only the checked draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base="repos/$GH_REPO"
+          gh api --paginate --slurp "$base/releases?per_page=100" |
+            jq -e 'all(.[][]; .tag_name != env.TAG)'
+          gh api "$base/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA"
+          gh release create "$TAG" "$FILE" --draft --prerelease --verify-tag --title "$TAG" --notes "SHA256 $DIGEST"
+          id=$(gh api --paginate "$base/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .id")
+          [[ "$id" =~ ^[0-9]+$ ]]
+          check() {
+            test "$(gh api "$base/git/ref/tags/$TAG" --jq .object.sha)" = "$SHA"
+            gh api "$base/releases/$id" | jq -e --argjson draft "$1" '
+              .tag_name == env.TAG and .draft == $draft and .prerelease and
+              (.assets | length == 1) and .assets[0].name == env.FILE and .assets[0].digest == ("sha256:" + env.DIGEST)'
+          }
+          check true
+          gh api -X PATCH "$base/releases/$id" -F draft=false -F prerelease=true -f make_latest=false
+          check false
