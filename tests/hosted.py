@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import certificates
 import door
@@ -271,7 +271,14 @@ http {{
 
         # Only loopback exists here. The real hostname cannot be reached.
         client = runpy.run_path('ce-edge')
-        with patch('http.client.HTTPSConnection', wraps=http.client.HTTPSConnection) as https:
+        https = Mock()
+        init = http.client.HTTPSConnection.__init__
+
+        def record_address(connection, *args, **kwargs):
+            https(*args, **kwargs)
+            init(connection, *args, **kwargs)
+
+        with patch.object(http.client.HTTPSConnection, '__init__', record_address):
             failure = client['run'](['preview', 'open', WEB, '--to', '20000', '--hours', '2'], transport)
             https.assert_called_once_with(WEB, timeout=5)
         self.assertFalse(failure['ok'])
