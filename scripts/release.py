@@ -21,6 +21,7 @@ EMPTY = encode(dict(schema=SCHEMA, routes={}, previous={}))
 WORK = STATE / 'release-state'
 PENDING = WORK / 'pending.json'
 VERIFIED = WORK / 'verified.json'
+TRIAL = WORK / 'trial.json', WORK / 'trial-rollback.json'
 FILES = {n: LIB / n for n in ('gateway.py', 'certificates.py', 'rpc.py', 'health.py',
                               'expire.py', 'forced', 'VERSION', 'COMMIT')}
 FILES.update({'ce-edge-rpc': Path('/usr/local/bin/ce-edge-rpc'),
@@ -151,6 +152,8 @@ def restore(record, receipt):
         old = before['files']['VERSION']
         if old:
             require(version() == old[1].strip(), 'unexpected restored version')
+    for path in TRIAL:
+        atomic(path, None)
     print('After undo:', version())
     atomic(receipt, None)
 
@@ -172,7 +175,9 @@ def activate(record, name, target):
 def verify(record, name, target):
     sys.path.insert(0, str(LIB))
     sys.modules.pop('rpc', None)
-    runpy.run_path(str(PACKAGE / 'scripts/try.py'))['exercise'](name, target)
+    runpy.run_path(str(PACKAGE / 'scripts/try.py'))['exercise'](name, target, *TRIAL)
+    for path in TRIAL:
+        atomic(path, None)
     require(snapshot() == record['new'] and timer() == [True, True], 'activation incomplete')
     require(hashlib.sha256(read(ROUTES)).hexdigest() == record['before']['routes'], 'route list changed')
     require(foreign() == record['before']['sites'], 'site files changed')

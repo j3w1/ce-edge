@@ -1,0 +1,33 @@
+#!/bin/bash
+# No systemd in the trial container. Track timer state and reload a real nginx.
+set -eu
+case "$*" in
+  daemon-reload) ;;
+  'enable gateway-expire.timer') touch /root/enabled ;;
+  'disable gateway-expire.timer') rm -f /root/enabled ;;
+  'start gateway-expire.timer') touch /run/active ;;
+  'stop gateway-expire.timer') rm -f /run/active ;;
+  'show -p LoadState,UnitFileState,ActiveState gateway-expire.timer')
+    if [[ ! -e /etc/systemd/system/gateway-expire.timer ]]; then
+      echo LoadState=not-found
+      exit
+    fi
+    echo LoadState=loaded
+    if [[ -e /root/enabled ]]; then echo UnitFileState=enabled; else echo UnitFileState=disabled; fi
+    if [[ -e /run/active ]]; then echo ActiveState=active; else echo ActiveState=inactive; fi ;;
+  'reload nginx')
+    # Wait for the current workers to retire after the asynchronous HUP.
+    python3 -I -c '
+import os, pathlib, selectors, subprocess
+master = pathlib.Path("/run/nginx.pid").read_text().strip()
+children = pathlib.Path(f"/proc/{master}/task/{master}/children").read_text().split()
+with selectors.DefaultSelector() as selector:
+    for pid in children:
+        selector.register(os.pidfd_open(int(pid)), selectors.EVENT_READ)
+    subprocess.run(["nginx", "-s", "reload"], check=True)
+    if not selector.select(8):
+        raise SystemExit("nginx did not reload")
+' ;;
+  'is-active --quiet nginx') kill -0 "$(cat /run/nginx.pid)" ;;
+  *) echo "Unexpected systemctl command $*" >&2; exit 2 ;;
+esac
