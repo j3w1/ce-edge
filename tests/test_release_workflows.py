@@ -28,12 +28,16 @@ case "$*" in
   *'--paginate'*) echo 27 ;;
   *'/git/ref/tags/'*) echo "$SHA" ;;
   'api -X PATCH '*) rm -f draft ;;
-  *'/releases/latest'*) echo 27 ;;
+  *'/releases/latest --jq .id') echo 27 ;;
+  *'/releases/latest')
+    if [[ "$SCENARIO" == swapped ]]; then DIGEST=changed; fi
+    printf '{"id":27,"tag_name":"%s","draft":false,"prerelease":false,"assets":[{"id":42,"name":"%s","digest":"sha256:%s"}]}\n' \
+      "$TAG" "$FILE" "$DIGEST" ;;
   *'/releases/27')
     draft=false
     if [[ -e draft ]]; then draft=true; fi
     if [[ "$SCENARIO" == replaced ]]; then DIGEST=changed; fi
-    printf '{"tag_name":"%s","draft":%s,"prerelease":true,"assets":[{"name":"%s","digest":"sha256:%s"}]}\n' \
+    printf '{"id":27,"tag_name":"%s","draft":%s,"prerelease":true,"assets":[{"id":42,"name":"%s","digest":"sha256:%s"}]}\n' \
       "$TAG" "$draft" "$FILE" "$DIGEST" ;;
   *) echo "Unexpected gh call $*" >&2; exit 2 ;;
 esac
@@ -58,7 +62,7 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertIn('actions/attest-build-provenance@', CUT.read_text())
         self.assertIn('gh attestation verify', SHIP.read_text())
 
-    def publication(self, workflow, scenario):
+    def run_publication(self, workflow, scenario):
         script = textwrap.dedent(workflow.read_text().rsplit('run: |\n', 1)[1])
         with tempfile.TemporaryDirectory() as folder:
             gh = Path(folder) / 'gh'
@@ -67,15 +71,24 @@ class ReleaseWorkflows(unittest.TestCase):
             env = dict(PATH=folder + ':/usr/bin:/bin', GH_REPO='example/gateway',
                        TAG='v0.1.1', SHA='a' * 40, DIGEST='b' * 64, FILE='ce-edge-0.1.1.tar.gz',
                        ID='27', COMMIT='a' * 40, SCENARIO=scenario)
-            expected = [env['TAG'], False, True, [[None, env['FILE'], 'sha256:' + env['DIGEST']]]]
+            expected = [env['TAG'], False, True, [[42, env['FILE'], 'sha256:' + env['DIGEST']]]]
             raw = json.dumps(expected, separators=(',', ':')) + '\n'
             env['SNAPSHOT'] = hashlib.sha256(raw.encode()).hexdigest() + '  -'
             proc = subprocess.run(['bash', '-eo', 'pipefail', '-c', script],
                                   cwd=folder, env=env, text=True, capture_output=True)
-            calls = (Path(folder) / 'calls').read_text()
-            self.assertEqual(proc.returncode == 0, scenario == 'success', (proc.stderr, calls))
-            self.assertEqual('PATCH' in calls, scenario == 'success')
-            return calls
+            return proc, (Path(folder) / 'calls').read_text()
+
+    def publication(self, workflow, scenario):
+        proc, calls = self.run_publication(workflow, scenario)
+        self.assertEqual(proc.returncode == 0, scenario == 'success', (proc.stderr, calls))
+        self.assertEqual('PATCH' in calls, scenario == 'success')
+        return calls
+
+    def test_ship_detects_asset_replaced_during_promotion(self):
+        proc, calls = self.run_publication(SHIP, 'swapped')
+        self.assertIn('PATCH', calls)
+        self.assertIn('releases/latest', calls)
+        self.assertNotEqual(proc.returncode, 0)
 
     def test_create_only_and_digest_readback(self):
         self.assertIn('release create', self.publication(CUT, 'success'))

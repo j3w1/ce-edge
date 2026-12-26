@@ -1,11 +1,14 @@
 """Release policy and package checks. The destructive trial lives in Docker."""
 import hashlib
 import importlib.util
+import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('release', 'tools/build-release.py')
 release = importlib.util.module_from_spec(spec)
@@ -21,6 +24,29 @@ def run(commit, number, **changes):
 
 
 class Release(unittest.TestCase):
+    def test_select_queries_the_repository_for_runs_jobs_and_releases(self):
+        responses = {
+            'actions/workflows/checks.yml/runs?branch=main&event=push&per_page=100':
+                [dict(workflow_runs=[run(HEAD, 17)])],
+            'actions/runs/17/jobs?per_page=100': [dict(jobs=[GREEN])],
+            'releases?per_page=100': [[]],
+        }
+
+        def command(*args):
+            if args[0] == 'git':
+                return HEAD if args[1] == 'rev-list' else ''
+            self.assertEqual(args[:-1], ('gh', 'api', '--paginate', '--slurp'))
+            path = args[-1].format(owner='example', repo='gateway')
+            self.assertTrue(path.startswith('repos/example/gateway/'), path)
+            return json.dumps(responses.pop(path.removeprefix('repos/example/gateway/')))
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(release, 'output', command):
+            output = Path(folder) / 'selection'
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+                release.select()
+            self.assertEqual(responses, {})
+            self.assertEqual(output.read_text().splitlines(), [f'sha={HEAD}', 'version=0.1.0', 'previous='])
+
     def test_green_main_only(self):
         jobs = {1: [GREEN], 2: [GREEN, dict(GREEN, conclusion='skipped')]}
         pick = lambda rows: release.select_green_commit([HEAD, OLD], rows, jobs.get)
