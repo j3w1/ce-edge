@@ -4,7 +4,35 @@ ce-edge lets a caller publish an expiring preview, manage a public site or conne
 
 The gateway runs on Linux with Python 3.11 or later and uses only the Python standard library. Public routes use nginx. A separate private listener accepts Tailscale TCP forwarding on the service host. The client and gateway need their own configuration before the first route change. See [Authority](#authority) for setup and the [caller contract](CONTRACT.md) for JSON requests and responses.
 
-The [MIT-licensed source](LICENSE) includes no installer, enrolled callers, site data or credentials. To run the unit tests from the repository root, use `python3 -m unittest discover -s tests`. The [hosted workflow](.github/workflows/checks.yml) also exercises nginx, OpenSSL and sshd and checks the firewall rules in a separate network namespace. **Run the hosted scripts only on a disposable machine.** They create an account, install files and add a sudo rule on the runner.
+The [MIT-licensed source](LICENSE) includes no enrolled callers, site data or credentials. The [hosted workflow](.github/workflows/checks.yml) runs the unit tests, exercises nginx, OpenSSL and sshd, checks the firewall rules in a separate network namespace and tries a package in Docker. The container runs real nginx and TLS with simulated systemd timer controls. **Run the hosted scripts only on a disposable machine.** They create an account, install files and add a sudo rule on the runner.
+
+## Numbered releases
+
+Run **Cut release** on `main` in GitHub Actions. It selects the newest commit on the first-parent history with a successful push check, starting at `v0.1.0`. It tests a fresh install, an unnumbered upgrade, an update from the preceding release and recovery after interruptions. Until a release exists, it builds a synthetic older package. The workflow attests one archive and publishes a pre-release under a new tag. Run **Ship** on `main` with that tag to verify the asset and promote it to Latest.
+
+Verify the downloaded archive before extracting it. Compare its SHA-256 with the release notes. For example, for the first version run
+
+```sh
+sha256sum ce-edge-0.1.0.tar.gz
+gh attestation verify ce-edge-0.1.0.tar.gz --repo j3w1/ce-edge --source-ref refs/heads/main \
+  --signer-workflow j3w1/ce-edge/.github/workflows/cut-release.yml --deny-self-hosted-runners
+```
+
+Extract the verified archive in a new root-controlled directory. In its top-level package directory, run `sha256sum --check --strict SHA256SUMS` and compare `VERSION` and `COMMIT` with the tag and its full commit ID. Keep this directory available for recovery.
+
+### Install or update the gateway
+
+Prepare the [grants](#authority), certificates and [nginx listener](#changes-and-recovery) first. Use a running nginx with the connection map and default rejection already configured. Reserve an unused preview name and a reachable HTTP target granted to it. The test briefly exposes that target through the public listener. Set `NAME` and `TARGET` to those values. Run these commands as root from the verified package, stopping on any error.
+
+```sh
+scripts/install.py
+scripts/check.py
+scripts/switch-on.py "$NAME" "$TARGET"
+```
+
+Install stages the gateway files without changing the active program. Check verifies checksums, Python syntax and nginx configuration. Switch-on holds the route lock from backup through the final check. It updates the gateway program and expiry timer and runs `try.py` to open, test and remove the preview. The test uses a copy of the registry to preserve route history and deadlines. It leaves caller keys, SSH, the firewall, other sites, the client and the private listener alone.
+
+An activation failure triggers undo. After an interruption, even after reboot, run `scripts/undo.py` from the same package before retrying. It restores the previous installation and reports the resulting version. Repeating undo is safe. The previous installation remains available until the next successful update. To repeat the live test, run `scripts/try.py "$NAME" "$TARGET"`. A failed live test also triggers undo.
 
 ## Caller contract
 

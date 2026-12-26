@@ -14,3 +14,7 @@ jobs:
       - run: python3 -m unittest discover -s tests
       - run: sudo apt-get update && sudo apt-get install -y nginx nftables openssl openssh-server
       - run: sudo unshare --net -- bash tests/hosted.sh
+      - name: Test package installation, update and recovery in Docker
+        run: |
+          python3 tools/build-release.py "$GITHUB_SHA" 0.1.0
+          bash tests/release-trial.sh "$GITHUB_SHA" 0.1.0
