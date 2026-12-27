@@ -284,6 +284,40 @@ class Client(unittest.TestCase):
         self.assertEqual(registry, self.registry.read_bytes())
         self.assertFalse(self.effects.mock_calls)
 
+    def test_private_rollback_refuses_duplicate_door_and_can_retry(self):
+        from gateway import encode
+
+        doors = self.base / 'door.d'
+        doors.mkdir()
+        self.edge.doors = doors
+        name = fixture.CHAT
+        managed = self.edge.door_path(name)
+        self.call('route.private.set', name, 'tools', target='/run/tools/web.sock')
+        previous = self.registry.read_bytes(), managed.read_bytes()
+        with patch.object(self.edge, 'rollback', side_effect=RuntimeError('interrupted')), \
+                patch.object(self.effects, 'reload', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(Refused, 'rollback pending'):
+                self.call('route.remove', name, 'tools')
+        conflict = doors / 'manual.json'
+        manual = encode(dict(name=name, certificate=name, socket='/run/manual/web.sock'))
+        conflict.write_bytes(manual)
+        pending = self.edge.pending.read_bytes()
+        interrupted_registry = self.registry.read_bytes()
+        self.effects.reload.reset_mock()
+
+        with self.assertRaisesRegex(Refused, 'door drift'):
+            self.edge.rollback()
+        self.assertEqual(self.edge.pending.read_bytes(), pending)
+        self.assertEqual(self.registry.read_bytes(), interrupted_registry)
+        self.assertEqual(conflict.read_bytes(), manual)
+        self.assertFalse(managed.exists())
+        self.effects.reload.assert_not_called()
+
+        conflict.unlink()
+        self.edge.rollback()
+        self.assertEqual((self.registry.read_bytes(), managed.read_bytes()), previous)
+        self.assertFalse(self.edge.pending.exists())
+
     @patch('http.client.HTTPSConnection')
     def test_partial_replies_do_not_confirm_set_or_undo(self, https):
         result = self.publish()
@@ -333,6 +367,33 @@ class Client(unittest.TestCase):
         self.assertTrue(self.run_client(argv, self.success(result))['ok'])
         https.assert_called_once_with(fixture.CHAT, timeout=5)
         https.return_value.request.assert_called_once_with('GET', '/ready')
+
+    @patch('http.client.HTTPSConnection')
+    def test_incomplete_private_set_reply_is_unclear(self, https):
+        import io
+        import json
+        import runpy
+        import subprocess
+
+        target = '/run/tools/web.sock'
+        argv = ['ce-edge', 'name', 'add', fixture.CHAT, '--to', target]
+        result = self.call('route.private.set', fixture.CHAT, 'tools', target=target)
+        https.return_value.sock.getpeername.return_value = ('100.64.0.2', 443)
+        https.return_value.getresponse.return_value.status = 204
+        for missing in ('owner', 'certificate', 'dns'):
+            row = dict(result['after'])
+            del row[missing]
+            raw = json.dumps(self.success(dict(result, after=row))).encode()
+            with self.subTest(missing=missing), patch('sys.argv', argv), \
+                    patch('sys.stdout', new_callable=io.StringIO) as stdout, \
+                    patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, raw)) as ssh:
+                with self.assertRaises(SystemExit) as exit_status:
+                    runpy.run_path('ce-edge', run_name='__main__')
+                self.assertEqual(exit_status.exception.code, 1)
+                self.assertEqual(json.loads(stdout.getvalue()),
+                                 dict(api_version=API, ok=False, error='unclear reply'))
+                ssh.assert_called_once()
+        https.assert_not_called()
 
     @patch('http.client.HTTPSConnection')
     def test_client_never_undoes_a_replacement_or_uncertain_readback(self, https):

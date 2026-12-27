@@ -293,11 +293,18 @@ class Gateway:
     def door_path(self, name):
         return self.doors / ('gateway-' + digest(name) + '.json')
 
+    def require_unique_door(self, name):
+        managed = self.door_path(name)
+        require(all(read_json(read(path, 4096)).get('name') != name for path in self.doors.iterdir()
+                    if path.suffix == '.json' and path != managed), 'door drift')
+
     def rollback(self):
         backup = read_json(read(self.pending, 4 << 20))
         name = hostname(backup['name'])
         require(backup.get('registry') is not None, 'route list missing')
         previous = read_json(backup['registry'])['routes'].get(name)
+        if backup.get('door') is not None:
+            self.require_unique_door(name)
         atomic(self.registry, backup['registry'].encode())
         for key, path in [('nginx', self.conf), ('door', self.door_path(name))]:
             if key in backup:
@@ -411,8 +418,7 @@ class Gateway:
         if new:
             self.valid(name, new)
             if new['kind'] == 'private':
-                require(all(read_json(read(p, 4096)).get('name') != name for p in self.doors.iterdir()
-                            if p.suffix == '.json' and p != self.door_path(name)), 'door drift')
+                self.require_unique_door(name)
             require(new['expires_at'] is None or new['expires_at'] > self.clock(), 'expired')
             require(not any(key != name and row['target'] == new['target']
                             for key, row in routes.items()), 'destination already in use')
