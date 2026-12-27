@@ -19,13 +19,14 @@ case "$*" in
   *--slurp*)
     case "$SCENARIO" in
       draft) echo '[[{"tag_name":"v0.1.1","draft":true}]]' ;;
+      retry) echo '[[{"id":27,"tag_name":"v0.1.1","draft":true,"body":"SHA256 '"$DIGEST"'\n\n<!-- Cut release run 123 -->"}]]' ;;
       downgrade) echo '[[{"tag_name":"v0.1.2","draft":false,"prerelease":false}]]' ;;
       *) echo '[[]]' ;;
     esac ;;
   *'/git/refs '*)
     if [[ "$SCENARIO" == collision ]]; then exit 1; fi ;;
   'release create '*) touch draft ;;
-  *'--paginate'*) echo 27 ;;
+  *'--paginate'*) if [[ "$SCENARIO" != stale ]]; then echo 27; fi ;;
   *'/git/ref/tags/'*)
     if [[ "$SCENARIO" == moved && -e promoted ]]; then echo moved; else echo "$SHA"; fi ;;
   'api -X PATCH '*) rm -f draft; touch promoted ;;
@@ -71,7 +72,8 @@ class ReleaseWorkflows(unittest.TestCase):
             gh.chmod(0o755)
             env = dict(PATH=folder + ':/usr/bin:/bin', GH_REPO='example/gateway',
                        TAG='v0.1.1', SHA='a' * 40, DIGEST='b' * 64, FILE='ce-edge-0.1.1.tar.gz',
-                       ID='27', COMMIT='a' * 40, SCENARIO=scenario)
+                       ID='27', COMMIT='a' * 40, SCENARIO=scenario, GITHUB_RUN_ID='123',
+                       GITHUB_RUN_ATTEMPT='2' if scenario == 'retry' else '1')
             expected = [env['TAG'], [[42, env['FILE'], 'sha256:' + env['DIGEST']]]]
             raw = json.dumps(expected, separators=(',', ':')) + '\n'
             env['SNAPSHOT'] = hashlib.sha256(raw.encode()).hexdigest() + '  -'
@@ -107,3 +109,15 @@ class ReleaseWorkflows(unittest.TestCase):
         self.publication(SHIP, 'success')
         self.publication(SHIP, 'downgrade')
         self.publication(SHIP, 'replaced')
+
+    def test_cut_publishes_when_the_created_draft_is_missing_from_the_list(self):
+        proc, calls = self.run_publication(CUT, 'stale')
+        self.assertEqual(proc.returncode, 0, (proc.stderr, calls))
+        self.assertIn('PATCH repos/example/gateway/releases/27 ', calls)
+
+    def test_cut_retries_its_existing_draft(self):
+        proc, calls = self.run_publication(CUT, 'retry')
+        self.assertEqual(proc.returncode, 0, (proc.stderr, calls))
+        self.assertIn('PATCH repos/example/gateway/releases/27 ', calls)
+        self.assertNotIn('api -X POST repos/example/gateway/releases ', calls)
+        self.assertNotIn('/git/refs ', calls)
