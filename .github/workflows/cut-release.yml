@@ -82,19 +82,65 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          base="repos/$GH_REPO"
-          gh api --paginate --slurp "$base/releases?per_page=100" |
-            jq -e 'all(.[][]; .tag_name != env.TAG)'
-          gh api "$base/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA"
-          gh release create "$TAG" "$FILE" --draft --prerelease --verify-tag --title "$TAG" --notes "SHA256 $DIGEST"
-          id=$(gh api --paginate "$base/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .id")
-          [[ "$id" =~ ^[0-9]+$ ]]
-          check() {
-            test "$(gh api "$base/git/ref/tags/$TAG" --jq .object.sha)" = "$SHA"
-            gh api "$base/releases/$id" | jq -e --argjson draft "$1" '
-              .tag_name == env.TAG and .draft == $draft and .prerelease and
-              (.assets | length == 1) and .assets[0].name == env.FILE and .assets[0].digest == ("sha256:" + env.DIGEST)'
+          fail() {
+            echo "::error::$*" >&2
+            exit 1
           }
-          check true
-          gh api -X PATCH "$base/releases/$id" -F draft=false -F prerelease=true -f make_latest=false
-          check false
+          base="repos/$GH_REPO"
+          notes=$(printf 'SHA256 %s\n\n<!-- Cut release run %s -->' "$DIGEST" "$GITHUB_RUN_ID")
+          matches=$(gh api --paginate --slurp "$base/releases?per_page=100" |
+            jq -ce '[.[][] | select(.tag_name == env.TAG)]') || fail "Could not check existing releases for $TAG."
+          if [[ "$matches" == '[]' ]]; then
+            gh api "$base/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" ||
+              fail "Could not reserve a new tag $TAG. Reusing a reserved tag requires this run's draft."
+            id=$(gh api -X POST "$base/releases" -f tag_name="$TAG" -f name="$TAG" -f body="$notes" \
+              -F draft=true -F prerelease=true | jq -er '.id | numbers') ||
+              fail "Could not create a draft with a release ID for $TAG."
+          else
+            [[ "$GITHUB_RUN_ATTEMPT" -gt 1 ]] || fail "A release for $TAG already exists."
+            id=$(jq -er --arg notes "$notes" 'select(length == 1 and .[0].body == $notes) | .[0].id | numbers' <<<"$matches") ||
+              fail "Could not identify this run's release for $TAG."
+          fi
+          [[ "$id" =~ ^[1-9][0-9]*$ ]] || fail "Invalid release ID for $TAG."
+          read_release() {
+            local commit
+            commit=$(gh api "$base/git/ref/tags/$TAG" --jq .object.sha) || fail "Could not read tag $TAG."
+            [[ "$commit" == "$SHA" ]] || fail "Tag $TAG does not point to the checked commit."
+            release=$(gh api "$base/releases/$id") || fail "Could not read release $id for $TAG."
+            jq -e --argjson id "$id" --arg notes "$notes" '
+              .id == $id and .tag_name == env.TAG and .body == $notes and .prerelease == true and
+              (.draft | type == "boolean") and (.assets | type == "array")
+            ' <<<"$release" >/dev/null || fail "Release $id does not match this run's pre-release for $TAG."
+          }
+          check_asset() {
+            jq -e '(.assets | length == 1) and .assets[0].name == env.FILE and
+              .assets[0].digest == ("sha256:" + env.DIGEST)
+            ' <<<"$release" >/dev/null || fail "Release $id does not contain the checked archive $FILE."
+          }
+          read_release
+          # GitHub can leave an empty starter asset after a failed upload.
+          if [[ "$GITHUB_RUN_ATTEMPT" -gt 1 ]] && starter=$(jq -er '
+            select(.draft and (.assets | length == 1)) | .assets[0] |
+            select(.name == env.FILE and .state == "starter" and .size == 0) | .id | numbers
+          ' <<<"$release"); then
+            [[ "$starter" =~ ^[1-9][0-9]*$ ]] || fail "Invalid starter asset ID on draft $id."
+            gh api -X DELETE "$base/releases/assets/$starter" ||
+              fail "Could not remove empty starter asset $starter from draft $id."
+            read_release
+          fi
+          if jq -e '.draft and (.assets | length == 0)' <<<"$release" >/dev/null; then
+            printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
+              curl --config - --fail-with-body --silent --show-error \
+                -H 'Content-Type: application/gzip' --data-binary "@$FILE" \
+                "https://uploads.github.com/$base/releases/$id/assets?name=$FILE" ||
+              fail "Could not upload $FILE to draft $id."
+            read_release
+          fi
+          check_asset
+          if jq -e '.draft' <<<"$release" >/dev/null; then
+            gh api -X PATCH "$base/releases/$id" -F draft=false -F prerelease=true -f make_latest=false ||
+              fail "Could not publish draft $id for $TAG."
+            read_release
+            check_asset
+          fi
+          jq -e '.draft == false' <<<"$release" >/dev/null || fail "Release $id is still a draft."
