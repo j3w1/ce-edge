@@ -1,4 +1,5 @@
 """Destructive release test. Only run in the disposable image built by release-trial.sh."""
+import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -342,7 +343,27 @@ def last_gateway():
     assert rpc('edge.health', hostname=KEEP)['tested'] is True
     rpc('route.preview.close', hostname=KEEP)
     remaining = empty | {str(ROUTES): (ROUTES.stat().st_mode, ROUTES.read_bytes())}
-    undo(new, 'uninstalled', remaining)
+    # More bytes than the pipe can hold prove the installed RPC has begun
+    # reading. Keep stdin open until both undo calls have finished.
+    with subprocess.Popen([RPC, '--caller', 'team'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          pipesize=4096) as delayed:
+        size = fcntl.fcntl(delayed.stdin, fcntl.F_GETPIPE_SZ)
+        assert size < 32768 - 1024
+        delayed.stdin.write(b' ' * (size + 1))
+        delayed.stdin.flush()
+        undo(new, 'uninstalled', remaining)
+        restore = dict(api_version='ce-edge/v1', op='route.undo', params=dict(hostname=KEEP))
+        output, _ = delayed.communicate(json.dumps(restore).encode(), timeout=10)
+        reply = json.loads(output)
+        assert delayed.returncode == 0 and reply['ok'] is False, reply
+        assert state() == remaining and not rollback.exists()
+    try:
+        with socket.create_connection(('127.0.0.1', 443), timeout=5) as sock, \
+                ssl.create_default_context().wrap_socket(sock, server_hostname=KEEP):
+            raise AssertionError('delayed RPC restored the removed route')
+    except ssl.SSLError as error:
+        assert error.reason == 'TLSV1_UNRECOGNIZED_NAME', error
+    print('A request held across uninstall could not reopen the route or change undo history')
     print('Explicit undo and failed repeat trial kept the last gateway until its live route was closed')
 
 
