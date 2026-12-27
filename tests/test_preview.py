@@ -113,6 +113,8 @@ class Routes(unittest.TestCase):
         self.assertEqual(self.conf.read_text(), 'other')
 
     def test_failed_private_check_restores_drop_in(self):
+        self.edge.doors = self.base / 'door.d'
+        self.edge.doors.mkdir()
         self.call('route.private.set', CHAT, 'tools', target='/run/tools/web.sock')
         path = self.edge.door_path(CHAT)
         original = self.registry.read_bytes(), path.read_bytes()
