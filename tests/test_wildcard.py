@@ -135,7 +135,7 @@ class WildcardTests(unittest.TestCase):
 
     def _default_dns(self, zone, cfg, creds, *, domain=None, **kw):
         return {
-            'domain': domain or 'example.com',
+            'domain': domain or 'example.com', 'email_type': 'MX',
             'records': [
                 {'name': '@', 'type': 'A', 'address': '192.0.2.1', 'ttl': 1800, 'mx_pref': None},
                 {'name': '*.preview', 'type': 'A', 'address': '192.0.2.1', 'ttl': 1800, 'mx_pref': None},
@@ -912,6 +912,7 @@ class WildcardDnsListTests(unittest.TestCase):
             saved_doc = json.loads(dns_files[0].read_bytes())
             self.assertEqual(saved_doc['domain'], 'example.com')
             self.assertEqual(saved_doc['zone'], ZONE)
+            self.assertEqual(saved_doc['email_type'], 'MX')
             self.assertEqual(len(saved_doc['records']), 5)
             observed.append((store.name, len(self.provider.requests), dns_files[0]))
             # Simulate Namecheap setHosts rewriting all HostIds, reordering hosts,
@@ -974,23 +975,26 @@ class WildcardDnsListTests(unittest.TestCase):
 
     def test_change_before_order_refuses_without_calling_order(self):
         cases = [
-            ('lost-record', lambda rows: rows[1:], 'lost A @'),
-            ('changed-address', lambda rows: [dict(rows[0], address='192.0.2.99'), *rows[1:]], 'changed A @'),
-            ('changed-ttl', lambda rows: [dict(rows[0], ttl=60), *rows[1:]], 'changed A @'),
-            ('changed-mx-pref', lambda rows: [*rows[:2], dict(rows[2], mx_pref=20), *rows[3:]], 'changed MX @'),
+            ('lost-record', lambda rows: rows[1:], 'MX', 'lost A @'),
+            ('changed-address', lambda rows: [dict(rows[0], address='192.0.2.99'), *rows[1:]], 'MX', 'changed A @'),
+            ('changed-ttl', lambda rows: [dict(rows[0], ttl=60), *rows[1:]], 'MX', 'changed A @'),
+            ('changed-mx-pref', lambda rows: [*rows[:2], dict(rows[2], mx_pref=20), *rows[3:]], 'MX', 'changed MX @'),
+            ('changed-email-type', lambda rows: rows, 'NONE', 'changed EmailType MX -> NONE'),
             ('added-challenge-before-order', lambda rows: [*rows, {
                 'host_id': 99, 'name': '_acme-challenge.preview', 'type': 'TXT', 'address': 'concurrent', 'ttl': 60,
-            }], 'added TXT _acme-challenge.preview'),
+            }], 'MX', 'added TXT _acme-challenge.preview'),
         ]
-        for label, mutate, expected_text in cases:
+        for label, mutate, email_after, expected_text in cases:
             with self.subTest(case=label):
                 call_num = {'n': 0}
 
                 def reply(form):
                     call_num['n'] += 1
                     base = self._base_hosts()
-                    rows = base if call_num['n'] == 1 else mutate(base)
-                    return 200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', rows)
+                    if call_num['n'] == 1:
+                        return 200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', base, email_type='MX')
+                    return (200, {'Content-Type': 'text/xml'},
+                            _namecheap_xml('example.com', mutate(base), email_type=email_after))
 
                 self.provider.handler_fn = reply
                 with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
@@ -1031,32 +1035,35 @@ class WildcardDnsListTests(unittest.TestCase):
 
     def test_lost_changed_or_unexpected_record_after_order_reports_saved_file_and_fails(self):
         cases = [
-            ('lost-cname', lambda rows: [r for r in rows if r['name'] != 'www'], 'lost CNAME www'),
-            ('changed-a-addr', lambda rows: [dict(rows[0], address='192.0.2.55'), *rows[1:]], 'changed A @'),
-            ('changed-a-ttl', lambda rows: [dict(rows[0], ttl=600), *rows[1:]], 'changed A @'),
-            ('changed-mx-pref', lambda rows: [*rows[:2], dict(rows[2], mx_pref=50), *rows[3:]], 'changed MX @'),
+            ('lost-cname', lambda rows: [r for r in rows if r['name'] != 'www'], 'MX', 'lost CNAME www'),
+            ('changed-a-addr', lambda rows: [dict(rows[0], address='192.0.2.55'), *rows[1:]], 'MX', 'changed A @'),
+            ('changed-a-ttl', lambda rows: [dict(rows[0], ttl=600), *rows[1:]], 'MX', 'changed A @'),
+            ('changed-mx-pref', lambda rows: [*rows[:2], dict(rows[2], mx_pref=50), *rows[3:]], 'MX', 'changed MX @'),
+            ('changed-email-type', lambda rows: rows, 'FWD', 'changed EmailType MX -> FWD'),
             ('lost-preexisting-challenge', lambda rows: [r for r in rows if r['name'] != '_acme-challenge.preview'],
-             'lost TXT _acme-challenge.preview'),
+             'MX', 'lost TXT _acme-challenge.preview'),
             ('mutated-preexisting-challenge', lambda rows: [
                 *rows[:-1], {'host_id': 99, 'name': '_acme-challenge.preview', 'type': 'TXT',
                              'address': 'different-val', 'ttl': 60},
-            ], 'lost TXT _acme-challenge.preview'),
+            ], 'MX', 'lost TXT _acme-challenge.preview'),
             ('added-other-challenge', lambda rows: [
                 *rows, {'host_id': 99, 'name': '_acme-challenge.other', 'type': 'TXT', 'address': 'tok', 'ttl': 60},
-            ], 'added TXT _acme-challenge.other'),
+            ], 'MX', 'added TXT _acme-challenge.other'),
             ('added-wrong-type-challenge', lambda rows: [
                 *rows, {'host_id': 99, 'name': '_acme-challenge.preview', 'type': 'A', 'address': '192.0.2.7', 'ttl': 60},
-            ], 'added A _acme-challenge.preview'),
+            ], 'MX', 'added A _acme-challenge.preview'),
         ]
-        for label, mutate, expected_text in cases:
+        for label, mutate, email_after, expected_text in cases:
             with self.subTest(case=label):
-                current = {'rows': self._base_hosts()}
+                current = {'rows': self._base_hosts(), 'email_type': 'MX'}
                 self.provider.handler_fn = lambda form: (
-                    200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', current['rows']),
+                    200, {'Content-Type': 'text/xml'},
+                    _namecheap_xml('example.com', current['rows'], email_type=current['email_type']),
                 )
 
                 def damage_dns(_store):
                     current['rows'] = mutate(self._base_hosts())
+                    current['email_type'] = email_after
 
                 effects = Mock()
                 order_fn, _ = self._sign_order(self.live_ca, self.live_ca_key, on_order=damage_dns)
@@ -1299,3 +1306,18 @@ class WildcardDnsListTests(unittest.TestCase):
             with self.subTest(bad_reply=bad_reply), self.assertRaisesRegex(gateway.Refused, 'dns client ip failed'):
                 wildcard.discover_client_ip(ip_url=self.provider.ip_url, opener=self.provider.opener)
         self.provider.ip_reply = (200, {'Content-Type': 'text/plain'}, b'192.0.2.10\n')
+
+        # http.client.HTTPException (e.g. IncompleteRead, BadStatusLine) turns into Refused cleanly.
+        import http.client
+        bad_opener = Mock()
+        bad_opener.open.side_effect = http.client.BadStatusLine('truncated')
+        with self.assertRaisesRegex(gateway.Refused, 'dns client ip failed'):
+            wildcard.discover_client_ip(ip_url=self.provider.ip_url, opener=bad_opener)
+        bad_read_opener = Mock()
+        bad_read_opener.open.side_effect = [
+            self.provider.opener.open(self.provider.ip_url),
+            http.client.IncompleteRead(b'<ApiResponse'),
+        ]
+        with self.assertRaisesRegex(gateway.Refused, 'dns record read failed'):
+            wildcard.read_dns_records(ZONE, self.tls_cfg, creds, domain='example.com',
+                                      api_url=self.provider.url, ip_url=self.provider.ip_url, opener=bad_read_opener)

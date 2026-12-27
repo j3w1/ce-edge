@@ -1,6 +1,7 @@
 """Root-only wildcard certificate staging, live switch, revert and daily renewal."""
 import argparse
 from collections import Counter
+import http.client
 import ipaddress
 import json
 import os
@@ -55,7 +56,7 @@ def discover_client_ip(*, ip_url=NAMECHEAP_IP_URL, opener=None):
             return str(ipaddress.IPv4Address(raw.decode('ascii').strip()))
     except Refused:
         raise
-    except (OSError, urllib.error.URLError, ValueError):
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
         raise Refused('dns client ip failed') from None
 
 
@@ -159,7 +160,7 @@ def parse_namecheap_hosts(xml_bytes, expected_domain):
         records.append({'name': raw_name.lower(), 'type': rtype, 'address': raw_addr,
                         'ttl': int(raw_ttl), 'mx_pref': mx_pref})
     records.sort(key=_record_key)
-    return {'domain': expected, 'records': records}
+    return {'domain': expected, 'email_type': (res.attrib.get('EmailType') or '').strip().upper(), 'records': records}
 
 
 def read_dns_records(zone, cfg, creds, *, domain=None, api_url=NAMECHEAP_URL, ip_url=NAMECHEAP_IP_URL, opener=None):
@@ -182,7 +183,7 @@ def read_dns_records(zone, cfg, creds, *, domain=None, api_url=NAMECHEAP_URL, ip
             require(resp.status == 200 and len(raw := resp.read(DNS_LIMIT + 1)) <= DNS_LIMIT, 'dns record read failed')
     except Refused:
         raise
-    except (OSError, urllib.error.URLError, ValueError):
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
         raise Refused('dns record read failed') from None
     return parse_namecheap_hosts(raw, target_domain)
 
@@ -190,9 +191,10 @@ def read_dns_records(zone, cfg, creds, *, domain=None, api_url=NAMECHEAP_URL, ip
 def save_dns_records(store, zone, snapshot, *, clock=time.time):
     dns_dir, domain = ensure_dir(store / 'dns'), hostname(snapshot['domain'])
     challenge_host_name(zone, domain)
+    require(isinstance(snapshot.get('email_type'), str), 'invalid dns record')
     records = sorted((_validate_record(dict(r)) for r in snapshot['records']), key=_record_key)
     data = encode({'schema': DNS_SCHEMA, 'zone': hostname(zone), 'domain': domain,
-                   'saved_at': int(clock()), 'records': records})
+                   'saved_at': int(clock()), 'email_type': snapshot['email_type'], 'records': records})
     for _ in range(8):
         path = dns_dir / f'{int(clock())}-{secrets.token_hex(6)}.json'
         if not path.exists():
@@ -207,9 +209,10 @@ def load_saved_dns_records(path, zone):
         doc = read_json(raw)
     except ValueError:
         raise Refused('invalid saved dns list') from None
-    require(isinstance(doc, dict) and set(doc) == {'schema', 'zone', 'domain', 'saved_at', 'records'}
+    require(isinstance(doc, dict) and set(doc) == {'schema', 'zone', 'domain', 'saved_at', 'email_type', 'records'}
             and doc['schema'] == DNS_SCHEMA and doc['zone'] == hostname(zone)
-            and type(doc['saved_at']) is int and isinstance(doc['records'], list), 'invalid saved dns list')
+            and type(doc['saved_at']) is int and isinstance(doc['email_type'], str)
+            and isinstance(doc['records'], list), 'invalid saved dns list')
     challenge_host_name(zone, doc['domain'])
     doc['records'] = [_validate_record(r) for r in doc['records']]
     return doc
@@ -228,6 +231,8 @@ def diff_dns_records(saved, current, *, challenge_host=None):
     for k, c in added_c.items():
         added_p[(k[0], k[1])] += c
     changes = []
+    if saved['email_type'] != current['email_type']:
+        changes.append(f'changed EmailType {saved["email_type"] or "none"} -> {current["email_type"] or "none"}')
     for name, rtype in sorted(missing_p.keys() | added_p.keys()):
         m, a = missing_p[(name, rtype)], added_p[(name, rtype)]
         n = min(m, a)
