@@ -10,6 +10,8 @@ The [MIT-licensed source](LICENSE) includes no enrolled callers, site data or cr
 
 Run **Cut release** on `main` in GitHub Actions. It selects the newest commit on the first-parent history with a successful push check, starting at `v0.1.0`. It tests a fresh install, an unnumbered upgrade, an update from the preceding release and recovery after interruptions. Until a release exists, it builds a synthetic older package. The workflow attests one archive and publishes a pre-release under a new tag. Run **Ship** on `main` with that tag to verify the asset and promote it to Latest.
 
+If publication stops after creating the draft, use **Re-run failed jobs** on the same **Cut release** run. The publish job checks the tag, the run marker and the archive digest before completing the pre-release. If it still fails, the publish step reports which check or GitHub operation stopped it.
+
 Verify the downloaded archive before extracting it. Compare its SHA-256 with the release notes. For example, for the first version run
 
 ```sh
