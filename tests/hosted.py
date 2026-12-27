@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import runpy
+import selectors
 import socket
 import ssl
 import subprocess
@@ -63,9 +64,10 @@ class Live(rpc.Effects):
 
 
 class LiveWildcardNginx(wildcard.Nginx):
-    def __init__(self, config, ctx):
+    def __init__(self, config, pid_file, ctx):
         super().__init__(context=ctx)
         self.args = ['nginx', '-c', str(config)]
+        self.pid_file = pid_file
         self.events = []
         self.timer_enabled = False
 
@@ -75,7 +77,29 @@ class LiveWildcardNginx(wildcard.Nginx):
 
     def reload(self):
         self.events.append('reload')
-        run(*self.args, '-s', 'reload')
+        master = self.pid_file.read_text().strip()
+        children = Path(f'/proc/{master}/task/{master}/children').read_text().split()
+        with selectors.DefaultSelector() as selector:
+            fds = []
+            for pid in children:
+                try:
+                    fd = os.pidfd_open(int(pid))
+                except ProcessLookupError:
+                    continue
+                fds.append(fd)
+                selector.register(fd, selectors.EVENT_READ)
+            try:
+                run(*self.args, '-s', 'reload')
+                deadline = time.monotonic() + 8
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError('nginx workers did not retire')
+                    for key, _ in selector.select(remaining):
+                        selector.unregister(key.fileobj)
+            finally:
+                for fd in fds:
+                    os.close(fd)
 
     def set_timer(self, enabled):
         self.events.append(('timer', enabled))
@@ -477,7 +501,7 @@ http {{
         self.assertEqual(served_der(demo), old_der)
         self.assertEqual(health.end_date(certs_dir / cert_id / 'fullchain.pem'), old_end)
 
-        wc_nginx = LiveWildcardNginx(nginx_conf, self.ctx)
+        wc_nginx = LiveWildcardNginx(nginx_conf, pid_file, self.ctx)
 
         # Failed live order, failed nginx -t, and failed reload all leave the old certificate serving.
         with patch.object(certificates, 'settings', return_value=tls_cfg), \
@@ -490,7 +514,7 @@ http {{
         self.assertEqual(served_der(demo), old_der)
         self.assertEqual(health.end_date(certs_dir / cert_id / 'fullchain.pem'), old_end)
 
-        broken_test = LiveWildcardNginx(nginx_conf, self.ctx)
+        broken_test = LiveWildcardNginx(nginx_conf, pid_file, self.ctx)
         real_test = broken_test.test
         failed_once = {'done': False}
 
@@ -512,7 +536,7 @@ http {{
         self.assertEqual(served_der(demo), old_der)
         self.assertEqual(health.end_date(certs_dir / cert_id / 'fullchain.pem'), old_end)
 
-        broken_reload = LiveWildcardNginx(nginx_conf, self.ctx)
+        broken_reload = LiveWildcardNginx(nginx_conf, pid_file, self.ctx)
         real_reload = broken_reload.reload
         reload_failed = {'done': False}
 

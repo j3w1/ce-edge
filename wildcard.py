@@ -238,7 +238,6 @@ def _activate(zone, cert_id, lock_fd, *, link_cert, state_dir, certs_dir, route_
             if link_cert and prior_record is None:
                 require(not _points_to(cert_path, current), 'invalid live link')
             orig_previous = prior_record['previous'] if prior_record is not None else old_link
-            need_timer = link_cert and (prior_record is None or prior_record.get('phase') != 'active')
             others = [p for p in (state_dir / 'wildcard').glob('*/live/switched.json') if p != switched]
 
             def apply_fn():
@@ -260,8 +259,8 @@ def _activate(zone, cert_id, lock_fd, *, link_cert, state_dir, certs_dir, route_
             _transact(
                 fx, apply_fn, rollback_fn,
                 verify_fn=(lambda: fx.verify_served(host, expected_der)) if host else None,
-                timer=True if need_timer else None,
-                restore_timer=not others,
+                timer=True if link_cert else None,
+                restore_timer=prior_record is None and not others,
                 commit_fn=(lambda: atomic(switched, encode({
                     'zone': zone, 'certificate': cert_id, 'previous': orig_previous, 'phase': 'active',
                 }))) if link_cert else None,
@@ -315,8 +314,12 @@ def revert(zone, *, state=None, certs=None, config=None, route_lock=None, effect
                 der, _ = certificates.openssl('x509', '-in', str(cert_path / 'fullchain.pem'), '-outform', 'DER')
                 fx.verify_served(host, der)
 
+        def rollback_revert():
+            atomic(switched, encode(record))
+            _set_link(cert_path, current_link)
+
         _transact(fx, lambda: _set_link(cert_path, record['previous']),
-                  lambda: _set_link(cert_path, current_link),
+                  rollback_revert,
                   verify_fn=verify_fn, timer=False if not others else None,
                   commit_fn=lambda: atomic(switched, None))
     return {'mode': 'reverted', 'zone': name, 'certificate': cert_id}
