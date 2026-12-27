@@ -84,6 +84,9 @@ def run(argv, transport=send):
             or not row['health_path'].startswith('/')
             or 'health_path' in params and row['health_path'] != params['health_path']):
         raise ValueError
+    if kind == 'private' and (not isinstance(row['owner'], str) or not row['owner']
+                              or row['certificate'] != name or row['dns']['mode'] != 'external'):
+        raise ValueError
     client = http.client.HTTPSConnection(name, timeout=5)
     try:
         if kind == 'private':
