@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew gateway wildcard certificates when due
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ce-edge/wildcard.py renew

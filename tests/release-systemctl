@@ -7,6 +7,10 @@ case "$*" in
   'disable gateway-expire.timer') rm -f /root/enabled ;;
   'start gateway-expire.timer') touch /run/active ;;
   'stop gateway-expire.timer') rm -f /run/active ;;
+  'enable gateway-wildcard.timer') touch /root/wildcard-enabled ;;
+  'disable gateway-wildcard.timer') rm -f /root/wildcard-enabled ;;
+  'start gateway-wildcard.timer') touch /run/wildcard-active ;;
+  'stop gateway-wildcard.timer') rm -f /run/wildcard-active ;;
   'show -p LoadState,UnitFileState,ActiveState gateway-expire.timer')
     if [[ ! -e /etc/systemd/system/gateway-expire.timer ]]; then
       echo LoadState=not-found

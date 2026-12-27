@@ -146,13 +146,16 @@ def summary(names, check=False, *, refs=None):
         return dict(active=observe(active, base + '.timer'),
                     last_success=observe(last_success, base + '.service'))
 
+    import wildcard
+    managed_cert, managed_timer = observe(wildcard.active_wildcard) or (None, None)
+
     return dict(version=observe(version),
                 nginx_running=observe(active, 'nginx.service'),
                 nginx_config_valid=observe(config_valid),
                 certificates=None if names is None else [
                     dict(hostname=name, expires_at=observe(end_date, CONFIG / 'certs' / (refs or {}).get(name, name) / 'fullchain.pem', name))
                     for name in names],
-                wildcard_expires_at=observe(end_date, WILDCARD),
-                renewal=timer('ce-dev-tls'), expiry=timer('gateway-expire'),
+                wildcard_expires_at=observe(end_date, managed_cert or WILDCARD),
+                renewal=timer(managed_timer or 'ce-dev-tls'), expiry=timer('gateway-expire'),
                 firewall_loaded=observe(firewall_loaded),
                 kernel_restart_pending=observe(kernel_pending))

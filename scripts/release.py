@@ -23,9 +23,12 @@ PENDING = WORK / 'pending.json'
 VERIFIED = WORK / 'verified.json'
 TRIAL = WORK / 'trial.json', WORK / 'trial-rollback.json'
 FILES = {n: LIB / n for n in ('gateway.py', 'certificates.py', 'rpc.py', 'health.py',
-                              'expire.py', 'forced', 'VERSION', 'COMMIT')}
+                              'expire.py', 'wildcard.py', 'forced', 'VERSION', 'COMMIT')}
 FILES.update({'ce-edge-rpc': Path('/usr/local/bin/ce-edge-rpc'),
-              TIMER: UNITS / TIMER, 'gateway-expire.service': UNITS / 'gateway-expire.service'})
+              'ce-edge-wildcard': Path('/usr/local/bin/ce-edge-wildcard'),
+              TIMER: UNITS / TIMER, 'gateway-expire.service': UNITS / 'gateway-expire.service',
+              'gateway-wildcard.timer': UNITS / 'gateway-wildcard.timer',
+              'gateway-wildcard.service': UNITS / 'gateway-wildcard.service'})
 
 
 def run(*args):
@@ -94,7 +97,7 @@ def sync(directory):
 
 
 def staged():
-    return {name: [0o755 if name in ('forced', 'ce-edge-rpc') else 0o644, read(PACKAGE / name).decode()]
+    return {name: [0o755 if name in ('forced', 'ce-edge-rpc', 'ce-edge-wildcard') else 0o644, read(PACKAGE / name).decode()]
             for name in FILES}
 
 
@@ -102,7 +105,7 @@ def check(record):
     run('sha256sum', '--check', '--strict', str(PACKAGE / 'SHA256SUMS'))
     require(staged() == record['new'], 'staged payload changed')
     for name, (_, text) in record['new'].items():
-        if name.endswith('.py') or name == 'ce-edge-rpc':
+        if name.endswith('.py') or name in ('ce-edge-rpc', 'ce-edge-wildcard'):
             compile(text, name, 'exec')
     require(not (STATE / 'rollback.json').exists(), 'route recovery required')
     run('nginx', '-t')
@@ -170,6 +173,13 @@ def restore(record, receipt):
             raise SystemExit(f'Cannot remove the last gateway. Live routes: {names}. '
                              'Run ce-edge list --json on the client. Have the owners remove the routes '
                              'before retrying scripts/undo.py.')
+        switched = sorted(p.parents[1].name for p in (STATE / 'wildcard').glob('*/live/switched.json'))
+        if switched and any(before['files'].get(path) is None for path in (
+                'wildcard.py', 'ce-edge-wildcard', 'gateway-wildcard.service', 'gateway-wildcard.timer')):
+            if trial:
+                reload_restored(record)
+            raise SystemExit(f'Cannot undo while wildcard renewal is switched for: {", ".join(switched)}. '
+                             'Run ce-edge-wildcard revert ZONE as root before retrying scripts/undo.py.')
         # Retire outstanding RPCs under the lock before dismantling the
         # last installation, even if undo itself stops halfway through.
         if before['files']['rpc.py'] is None and FILES['rpc.py'].exists():

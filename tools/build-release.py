@@ -17,9 +17,12 @@ VERSION_RE = re.compile(r'[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}')
 PACKAGE_STATIC_FILES = (
     'forced',
     'ce-edge-rpc',
+    'ce-edge-wildcard',
     'ce-edge',
     'gateway-expire.service',
     'gateway-expire.timer',
+    'gateway-wildcard.service',
+    'gateway-wildcard.timer',
     'gateway-door.service',
     'gateway-door.socket',
     'gateway-map.conf',
@@ -36,8 +39,8 @@ PACKAGE_SCRIPTS = (
     'scripts/try.py',
     'scripts/undo.py',
 )
-REQUIRED_RUNTIME_MODULES = ('gateway.py', 'rpc.py', 'health.py', 'certificates.py', 'expire.py', 'door.py')
-EXECUTABLE_PATHS = {'forced', 'ce-edge-rpc', 'ce-edge', *PACKAGE_SCRIPTS}
+REQUIRED_RUNTIME_MODULES = ('gateway.py', 'rpc.py', 'health.py', 'certificates.py', 'expire.py', 'door.py', 'wildcard.py')
+EXECUTABLE_PATHS = {'forced', 'ce-edge-rpc', 'ce-edge-wildcard', 'ce-edge', *PACKAGE_SCRIPTS}
 
 FILES = (*PACKAGE_STATIC_FILES, *PACKAGE_SCRIPTS, *REQUIRED_RUNTIME_MODULES, 'scripts/release.py')
 

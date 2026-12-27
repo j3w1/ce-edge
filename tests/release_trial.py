@@ -68,7 +68,17 @@ def seed():
         threading.Thread(target=server.serve_forever, daemon=True).start()
     CONFIG.mkdir()
     grants = {'*.history.example.test': dict(owner='team', kind='preview', host='127.0.0.1',
-                                           ports=[20000, 20000], reserved=[], certificate=NAME)}
+                                           ports=[20000, 20000], reserved=[], certificate=NAME),
+              '*.wildcard.example.test': dict(owner='team', kind='preview', host='127.0.0.1',
+                                            ports=[20002, 20002], reserved=[], certificate='wildcard.example.test')}
+    legacy = ROOT / 'legacy-wildcard'
+    legacy.mkdir()
+    run('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
+        '-nodes', '-keyout', legacy / 'privkey.pem', '-out', legacy / 'fullchain.pem',
+        '-days', '2', '-subj', '/CN=wildcard.example.test',
+        '-addext', 'subjectAltName=DNS:wildcard.example.test,DNS:*.wildcard.example.test')
+    (CONFIG / 'certs').mkdir(parents=True, exist_ok=True)
+    os.symlink(str(legacy), CONFIG / 'certs' / 'wildcard.example.test')
     for port, name in enumerate((NAME, KEEP), start=20000):
         grants[name] = dict(owner='team', kind='preview', targets=[f'127.0.0.1:{port}'], health_path='/')
         cert = CONFIG / 'certs' / name
@@ -393,6 +403,42 @@ def group_access():
     print('Group-only wrapper access survived failed activation and explicit undo')
 
 
+def wildcard_undo_guard():
+    # Release install alone never enables the wildcard timer.
+    assert not Path('/root/wildcard-enabled').exists() and not Path('/run/wildcard-active').exists()
+    zone = 'wildcard.example.test'
+    legacy = ROOT / 'legacy-wildcard'
+    live = STATE / 'wildcard' / zone / 'live'
+    gen = live / 'generations' / 'trial-gen'
+    gen.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for fname in ('fullchain.pem', 'privkey.pem'):
+        (gen / fname).write_bytes((legacy / fname).read_bytes())
+    (gen / 'privkey.pem').chmod(0o600)
+    current = live / 'current'
+    os.symlink('generations/trial-gen', current)
+    cert_link = CONFIG / 'certs' / zone
+    cert_link.unlink()
+    os.symlink(str(current), cert_link)
+    (live / 'switched.json').write_text(json.dumps(
+        {'zone': zone, 'certificate': zone, 'previous': {'link': str(legacy)}}))
+    Path('/root/wildcard-enabled').touch()
+    Path('/run/wildcard-active').touch()
+
+    saved = state(), VERIFIED.read_bytes()
+    proc = subprocess.run([*PY, new / 'scripts/undo.py'], capture_output=True, text=True)
+    assert proc.returncode and zone in proc.stderr and 'ce-edge-wildcard revert' in proc.stderr, proc
+    assert (state(), VERIFIED.read_bytes()) == saved and not PENDING.exists()
+
+    reverted = run('/usr/local/bin/ce-edge-wildcard', 'revert', zone, capture_output=True, text=True)
+    assert json.loads(reverted.stdout)['ok'] is True, reverted.stdout
+    assert not (live / 'switched.json').exists()
+    assert not Path('/root/wildcard-enabled').exists() and not Path('/run/wildcard-active').exists()
+    assert os.readlink(cert_link) == str(legacy)
+    guard()
+    shutil.rmtree(STATE / 'wildcard')
+    print('Undo refused while wildcard renewal was switched and succeeded after ce-edge-wildcard revert')
+
+
 empty = state()
 assert not LIB.exists()
 mask = os.umask(0o077)
@@ -406,6 +452,7 @@ wrapper = subprocess.run([LIB / 'forced', 'team'], user='nobody', group='nogroup
 assert wrapper.returncode == 1 and json.loads(wrapper.stdout)['error'] == 'forced command only'
 print('Unprivileged caller executed the restricted wrapper after installation under umask 077')
 script(new, 'try', NAME, TARGET)
+wildcard_undo_guard()
 undo(new, 'uninstalled', empty)
 print('Fresh installation, public test and undo passed')
 last_gateway()

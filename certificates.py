@@ -52,18 +52,22 @@ def validate_request(name, pem):
     return data
 
 
-def check_chain(chain, name, seconds=86400, ca=None):
+def check_chain(chain, name, seconds=86400, ca=None, *, extra_sans=(), verify_hosts=None, trust=True):
     args = ['x509', '-in', str(chain), '-noout']
     san, _ = openssl(*args, '-ext', 'subjectAltName')
-    require([line.strip() for line in san.decode().splitlines()][1:] == ['DNS:' + hostname(name)],
-            'certificate name mismatch')
+    lines = [line.strip() for line in san.decode().splitlines()]
+    expected = ['DNS:' + hostname(name), *('DNS:' + item for item in extra_sans)]
+    found = [item.strip() for line in lines[1:] for item in line.split(',')] if len(lines) == 2 else []
+    require(len(found) == len(expected) and set(found) == set(expected), 'certificate name mismatch')
     openssl(*args, '-checkend', str(seconds))
-    openssl('verify', '-purpose', 'sslserver', '-verify_hostname', name,
-            *(['-CAfile', str(ca)] if ca else []), '-untrusted', str(chain), str(chain))
+    if trust or ca is not None:
+        for host in (verify_hosts or (name,)):
+            openssl('verify', '-purpose', 'sslserver', '-verify_hostname', host,
+                    *(['-CAfile', str(ca)] if ca else []), '-untrusted', str(chain), str(chain))
 
 
-def check_issued(chain, name, csr, ca=None):
-    check_chain(chain, name, ca=ca)
+def check_issued(chain, name, csr, ca=None, **kwargs):
+    check_chain(chain, name, ca=ca, **kwargs)
     cert_key, _ = openssl('x509', '-in', str(chain), '-noout', '-pubkey')
     request_key, _ = openssl('req', '-noout', '-pubkey', data=csr)
     require(cert_key and cert_key == request_key, 'certificate key mismatch')
@@ -88,7 +92,7 @@ def credentials():
     return values
 
 
-def order(store, csr, cfg, lock_fd):
+def order(store, csr, cfg, lock_fd, *, server=None, cert_name=None):
     version = subprocess.run(['lego', '--version'], capture_output=True, check=True,
                              env=ENV, timeout=10).stdout
     require(re.search(rb'\bv?5\.', version), 'requires lego 5')
@@ -97,9 +101,12 @@ def order(store, csr, cfg, lock_fd):
                                 '.', 'NS'], capture_output=True, check=True, timeout=5, env=ENV)
         require(b'status: NOERROR,' in reply.stdout and re.search(rb'ANSWER: [1-9]', reply.stdout),
                 'resolver failed')
-    cmd = ['lego', 'run', '--accept-tos', '--email', cfg['email'], '--dns', 'namecheap',
-           '--key-type', 'EC256', '--path', str(store), '--csr', str(csr), '--ari-disable']
-    if (store / 'certificates' / (store.name + '.crt')).exists():
+    cmd = ['lego']
+    if server:
+        cmd.extend(['--server', server])
+    cmd.extend(['run', '--accept-tos', '--email', cfg['email'], '--dns', 'namecheap',
+                '--key-type', 'EC256', '--path', str(store), '--csr', str(csr), '--ari-disable'])
+    if (store / 'certificates' / ((cert_name or store.name) + '.crt')).exists():
         cmd.append('--renew-force')
     env = dict(ENV, **credentials(), LEGO_DNS_RESOLVERS=','.join(cfg['resolvers']))
     # Inherit the open file description. A lost parent cannot unlock a live DNS writer.
