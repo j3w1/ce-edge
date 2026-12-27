@@ -92,7 +92,7 @@ jobs:
             jq -ce '[.[][] | select(.tag_name == env.TAG)]') || fail "Could not check existing releases for $TAG."
           if [[ "$matches" == '[]' ]]; then
             gh api "$base/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" ||
-              fail "Could not reserve a new tag $TAG."
+              fail "Could not reserve a new tag $TAG. Reusing a reserved tag requires this run's draft."
             id=$(gh api -X POST "$base/releases" -f tag_name="$TAG" -f name="$TAG" -f body="$notes" \
               -F draft=true -F prerelease=true | jq -er '.id | numbers') ||
               fail "Could not create a draft with a release ID for $TAG."
@@ -118,6 +118,16 @@ jobs:
             ' <<<"$release" >/dev/null || fail "Release $id does not contain the checked archive $FILE."
           }
           read_release
+          # GitHub can leave an empty starter asset after a failed upload.
+          if [[ "$GITHUB_RUN_ATTEMPT" -gt 1 ]] && starter=$(jq -er '
+            select(.draft and (.assets | length == 1)) | .assets[0] |
+            select(.name == env.FILE and .state == "starter" and .size == 0) | .id | numbers
+          ' <<<"$release"); then
+            [[ "$starter" =~ ^[1-9][0-9]*$ ]] || fail "Invalid starter asset ID on draft $id."
+            gh api -X DELETE "$base/releases/assets/$starter" ||
+              fail "Could not remove empty starter asset $starter from draft $id."
+            read_release
+          fi
           if jq -e '.draft and (.assets | length == 0)' <<<"$release" >/dev/null; then
             printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
               curl --config - --fail-with-body --silent --show-error \
