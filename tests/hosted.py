@@ -409,9 +409,8 @@ http {{
         gateway.atomic(creds_path, gateway.encode({'NAMECHEAP_API_USER': 'testuser', 'NAMECHEAP_API_KEY': 'testkey'}))
         os.chmod(creds_path, 0o600)
         self.enterContext(patch.object(wildcard, 'read_dns_records', return_value={
-            'domain': 'example.com', 'email_type': 'MX',
-            'records': [{'name': '@', 'type': 'A', 'address': '192.0.2.1',
-                         'ttl': 1800, 'mx_pref': None, 'is_active': True}],
+            'domain': 'example.com',
+            'records': [{'name': '@', 'type': 'A', 'address': '192.0.2.1', 'ttl': 1800, 'mx_pref': None}],
         }))
 
         nginx_conf = self.root / 'wc-nginx.conf'

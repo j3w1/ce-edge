@@ -135,10 +135,10 @@ class WildcardTests(unittest.TestCase):
 
     def _default_dns(self, zone, cfg, creds, *, domain=None, **kw):
         return {
-            'domain': domain or 'example.com', 'email_type': 'MX',
+            'domain': domain or 'example.com',
             'records': [
-                {'name': '@', 'type': 'A', 'address': '192.0.2.1', 'ttl': 1800, 'mx_pref': None, 'is_active': True},
-                {'name': '*.preview', 'type': 'A', 'address': '192.0.2.1', 'ttl': 1800, 'mx_pref': None, 'is_active': True},
+                {'name': '@', 'type': 'A', 'address': '192.0.2.1', 'ttl': 1800, 'mx_pref': None},
+                {'name': '*.preview', 'type': 'A', 'address': '192.0.2.1', 'ttl': 1800, 'mx_pref': None},
             ],
         }
 
@@ -754,10 +754,25 @@ class _FakeNamecheapServer:
         csr.unlink()
 
         self.requests = []
+        self.ip_requests = 0
+        self.ip_reply = (200, {'Content-Type': 'text/plain'}, b'192.0.2.10\n')
         self.handler_fn = None
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == '/getip':
+                    parent.ip_requests += 1
+                    status, headers, body = parent.ip_reply
+                else:
+                    status, headers, body = 404, {}, b'not found'
+                self.send_response(status)
+                for hk, hv in headers.items():
+                    self.send_header(hk, hv)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_POST(self):
                 length = int(self.headers.get('Content-Length', '0'))
                 raw = self.rfile.read(length).decode('utf-8')
@@ -780,6 +795,7 @@ class _FakeNamecheapServer:
         srv.socket = server_ctx.wrap_socket(srv.socket, server_side=True)
         self.server = srv
         self.url = f'https://127.0.0.1:{srv.server_address[1]}/xml.response'
+        self.ip_url = f'https://127.0.0.1:{srv.server_address[1]}/getip'
         self.client_ctx = ssl.create_default_context(cafile=str(ca))
         self.opener = wildcard._https_opener(self.client_ctx)
         self.thread = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -860,7 +876,7 @@ class WildcardDnsListTests(unittest.TestCase):
 
         def _read(zone, cfg, creds, *, domain=None, **kw):
             return real_read(zone, cfg, creds, domain=domain, api_url=self.provider.url,
-                             client_ip='192.0.2.10', opener=self.provider.opener)
+                             ip_url=self.provider.ip_url, opener=self.provider.opener)
 
         return _read
 
@@ -880,10 +896,10 @@ class WildcardDnsListTests(unittest.TestCase):
         return _order, calls
 
     def test_dns_list_saved_before_order_for_stage_switch_and_renew(self):
-        state_hosts = {'rows': self._base_hosts(), 'email_type': 'MX'}
+        state_hosts = {'rows': self._base_hosts()}
         self.provider.handler_fn = lambda form: (
             200, {'Content-Type': 'text/xml'},
-            _namecheap_xml(f'{form["SLD"]}.{form["TLD"]}', state_hosts['rows'], email_type=state_hosts['email_type']),
+            _namecheap_xml(f'{form["SLD"]}.{form["TLD"]}', state_hosts['rows']),
         )
 
         observed = []
@@ -896,7 +912,6 @@ class WildcardDnsListTests(unittest.TestCase):
             saved_doc = json.loads(dns_files[0].read_bytes())
             self.assertEqual(saved_doc['domain'], 'example.com')
             self.assertEqual(saved_doc['zone'], ZONE)
-            self.assertEqual(saved_doc['email_type'], 'MX')
             self.assertEqual(len(saved_doc['records']), 5)
             observed.append((store.name, len(self.provider.requests), dns_files[0]))
             # Simulate Namecheap setHosts rewriting all HostIds, reordering hosts,
@@ -915,9 +930,8 @@ class WildcardDnsListTests(unittest.TestCase):
             order_stage, calls_stage = self._sign_order(self.staging_ca, self.staging_ca_key,
                                                         on_order=check_saved_and_simulate_lego)
             with patch.object(certificates, 'order', side_effect=order_stage):
-                res_stage = wildcard.stage(ZONE, state=self.state, config=self.config, clock=lambda: 1800000000)
+                wildcard.stage(ZONE, state=self.state, config=self.config, clock=lambda: 1800000000)
             self.assertEqual(len(calls_stage), 1)
-            self.assertEqual(res_stage['dns_saved'], str(observed[0][2]))
             self.assertEqual(observed[0][1], 2)  # save + pre-order check before order
             self.assertEqual(len(self.provider.requests), 3)  # + post-order check
 
@@ -926,11 +940,10 @@ class WildcardDnsListTests(unittest.TestCase):
             order_switch, calls_switch = self._sign_order(self.live_ca, self.live_ca_key, days=10,
                                                           on_order=check_saved_and_simulate_lego)
             with patch.object(certificates, 'order', side_effect=order_switch):
-                res_switch = wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
-                                             route_lock=self.route_lock, effects=Mock(), ca=self.live_ca,
-                                             clock=lambda: 1800000100)
+                wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                                route_lock=self.route_lock, effects=Mock(), ca=self.live_ca,
+                                clock=lambda: 1800000100)
             self.assertEqual(len(calls_switch), 1)
-            self.assertTrue(Path(res_switch['dns_saved']).is_file())
 
             # 3. Renew (live/dns already has switch snapshot, so check newest saved file)
             state_hosts['rows'] = self._base_hosts()
@@ -942,13 +955,13 @@ class WildcardDnsListTests(unittest.TestCase):
             order_renew, calls_renew = self._sign_order(self.live_ca, self.live_ca_key, days=60,
                                                         on_order=check_renew_saved)
             with patch.object(certificates, 'order', side_effect=order_renew):
-                res_renew = wildcard.renew(state=self.state, certs=self.certs, config=self.config,
-                                           route_lock=self.route_lock, effects=Mock(), ca=self.live_ca,
-                                           clock=lambda: 1800000200)
+                wildcard.renew(state=self.state, certs=self.certs, config=self.config,
+                               route_lock=self.route_lock, effects=Mock(), ca=self.live_ca,
+                               clock=lambda: 1800000200)
             self.assertEqual(len(calls_renew), 1)
-            self.assertTrue(Path(res_renew['zones'][0]['dns_saved']).is_file())
 
-        # Verify every provider request used getHosts with credentials and never called setHosts.
+        # Verify every provider request used Namecheap getip + getHosts with credentials and never called setHosts.
+        self.assertEqual(self.provider.ip_requests, 9)
         self.assertEqual(len(self.provider.requests), 9)
         for req in self.provider.requests:
             self.assertEqual(req['form']['Command'], 'namecheap.domains.dns.getHosts')
@@ -961,27 +974,23 @@ class WildcardDnsListTests(unittest.TestCase):
 
     def test_change_before_order_refuses_without_calling_order(self):
         cases = [
-            ('lost-record', lambda rows: rows[1:], 'MX', 'lost A @'),
-            ('changed-address', lambda rows: [dict(rows[0], address='192.0.2.99'), *rows[1:]], 'MX', 'changed A @'),
-            ('changed-ttl', lambda rows: [dict(rows[0], ttl=60), *rows[1:]], 'MX', 'changed A @'),
-            ('changed-mx-pref', lambda rows: [*rows[:2], dict(rows[2], mx_pref=20), *rows[3:]], 'MX', 'changed MX @'),
-            ('changed-active', lambda rows: [dict(rows[0], is_active=False), *rows[1:]], 'MX', 'changed A @'),
-            ('changed-email-type', lambda rows: rows, 'NONE', 'email_type MX -> NONE'),
+            ('lost-record', lambda rows: rows[1:], 'lost A @'),
+            ('changed-address', lambda rows: [dict(rows[0], address='192.0.2.99'), *rows[1:]], 'changed A @'),
+            ('changed-ttl', lambda rows: [dict(rows[0], ttl=60), *rows[1:]], 'changed A @'),
+            ('changed-mx-pref', lambda rows: [*rows[:2], dict(rows[2], mx_pref=20), *rows[3:]], 'changed MX @'),
             ('added-challenge-before-order', lambda rows: [*rows, {
                 'host_id': 99, 'name': '_acme-challenge.preview', 'type': 'TXT', 'address': 'concurrent', 'ttl': 60,
-            }], 'MX', 'added TXT _acme-challenge.preview'),
+            }], 'added TXT _acme-challenge.preview'),
         ]
-        for label, mutate, email_after, expected_text in cases:
+        for label, mutate, expected_text in cases:
             with self.subTest(case=label):
                 call_num = {'n': 0}
 
                 def reply(form):
                     call_num['n'] += 1
                     base = self._base_hosts()
-                    if call_num['n'] == 1:
-                        return 200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', base, email_type='MX')
-                    return (200, {'Content-Type': 'text/xml'},
-                            _namecheap_xml('example.com', mutate(base), email_type=email_after))
+                    rows = base if call_num['n'] == 1 else mutate(base)
+                    return 200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', rows)
 
                 self.provider.handler_fn = reply
                 with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
@@ -1002,7 +1011,7 @@ class WildcardDnsListTests(unittest.TestCase):
 
         # Tampered saved file before ordering also refuses without calling order.
         self.provider.handler_fn = lambda form: (
-            200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', self._base_hosts(), email_type='MX'))
+            200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', self._base_hosts()))
         real_make_req = wildcard.make_request
 
         def tamper_saved(zone, work):
@@ -1022,39 +1031,32 @@ class WildcardDnsListTests(unittest.TestCase):
 
     def test_lost_changed_or_unexpected_record_after_order_reports_saved_file_and_fails(self):
         cases = [
-            ('lost-cname', lambda rows: [r for r in rows if r['name'] != 'www'], 'MX', 'lost CNAME www'),
-            ('changed-a-addr', lambda rows: [dict(rows[0], address='192.0.2.55'), *rows[1:]], 'MX', 'changed A @'),
-            ('changed-a-ttl', lambda rows: [dict(rows[0], ttl=600), *rows[1:]], 'MX', 'changed A @'),
-            ('changed-mx-pref', lambda rows: [*rows[:2], dict(rows[2], mx_pref=50), *rows[3:]], 'MX', 'changed MX @'),
-            ('changed-email-type', lambda rows: rows, 'NONE', 'email_type MX -> NONE'),
+            ('lost-cname', lambda rows: [r for r in rows if r['name'] != 'www'], 'lost CNAME www'),
+            ('changed-a-addr', lambda rows: [dict(rows[0], address='192.0.2.55'), *rows[1:]], 'changed A @'),
+            ('changed-a-ttl', lambda rows: [dict(rows[0], ttl=600), *rows[1:]], 'changed A @'),
+            ('changed-mx-pref', lambda rows: [*rows[:2], dict(rows[2], mx_pref=50), *rows[3:]], 'changed MX @'),
             ('lost-preexisting-challenge', lambda rows: [r for r in rows if r['name'] != '_acme-challenge.preview'],
-             'MX', 'lost TXT _acme-challenge.preview'),
+             'lost TXT _acme-challenge.preview'),
             ('mutated-preexisting-challenge', lambda rows: [
                 *rows[:-1], {'host_id': 99, 'name': '_acme-challenge.preview', 'type': 'TXT',
                              'address': 'different-val', 'ttl': 60},
-            ], 'MX', 'lost TXT _acme-challenge.preview'),
+            ], 'lost TXT _acme-challenge.preview'),
             ('added-other-challenge', lambda rows: [
                 *rows, {'host_id': 99, 'name': '_acme-challenge.other', 'type': 'TXT', 'address': 'tok', 'ttl': 60},
-            ], 'MX', 'added TXT _acme-challenge.other'),
+            ], 'added TXT _acme-challenge.other'),
             ('added-wrong-type-challenge', lambda rows: [
                 *rows, {'host_id': 99, 'name': '_acme-challenge.preview', 'type': 'A', 'address': '192.0.2.7', 'ttl': 60},
-            ], 'MX', 'added A _acme-challenge.preview'),
-            ('added-inactive-challenge', lambda rows: [
-                *rows, {'host_id': 99, 'name': '_acme-challenge.preview', 'type': 'TXT',
-                        'address': 'tok', 'ttl': 60, 'is_active': False},
-            ], 'MX', 'added TXT _acme-challenge.preview'),
+            ], 'added A _acme-challenge.preview'),
         ]
-        for label, mutate, email_after, expected_text in cases:
+        for label, mutate, expected_text in cases:
             with self.subTest(case=label):
-                current = {'rows': self._base_hosts(), 'email_type': 'MX'}
+                current = {'rows': self._base_hosts()}
                 self.provider.handler_fn = lambda form: (
-                    200, {'Content-Type': 'text/xml'},
-                    _namecheap_xml('example.com', current['rows'], email_type=current['email_type']),
+                    200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', current['rows']),
                 )
 
                 def damage_dns(_store):
                     current['rows'] = mutate(self._base_hosts())
-                    current['email_type'] = email_after
 
                 effects = Mock()
                 order_fn, _ = self._sign_order(self.live_ca, self.live_ca_key, on_order=damage_dns)
@@ -1135,10 +1137,31 @@ class WildcardDnsListTests(unittest.TestCase):
                 wildcard.stage(ZONE, state=self.state, config=self.config, clock=lambda: 1800002300)
 
     def test_no_credential_or_key_printed_or_stored_in_saved_list(self):
-        # 1. Successful stage + failed post-order check via CLI main()
         current = {'rows': self._base_hosts()}
         self.provider.handler_fn = lambda form: (
-            200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', current['rows'], email_type='MX'))
+            200, {'Content-Type': 'text/xml'}, _namecheap_xml('example.com', current['rows']))
+        real_uid = os.geteuid()
+
+        def run_cli(argv, order_fn=None):
+            uids = iter([0])
+            stack = [
+                patch('os.geteuid', side_effect=lambda: next(uids, real_uid)),
+                patch.object(wildcard, 'CONFIG', self.config),
+                patch.object(wildcard, 'STATE', self.state),
+                patch.object(certificates, 'CONFIG', self.config),
+                patch.object(wildcard, 'read_dns_records', side_effect=self._wire_provider()),
+                patch('wildcard.subprocess.run', side_effect=self._fake_dig_soa()),
+            ]
+            if order_fn is not None:
+                stack.append(patch.object(certificates, 'order', side_effect=order_fn))
+            with patch('sys.stdout', new_callable=io.StringIO) as out, \
+                    patch('sys.stderr', new_callable=io.StringIO) as err:
+                from contextlib import ExitStack
+                with ExitStack() as es:
+                    for cm in stack:
+                        es.enter_context(cm)
+                    rc = wildcard.main(argv)
+            return rc, out.getvalue(), err.getvalue()
 
         def assert_clean(text, saved_files):
             for secret in (self.secret_user, self.secret_key, 'PRIVATE KEY'):
@@ -1148,45 +1171,29 @@ class WildcardDnsListTests(unittest.TestCase):
                 for secret in (self.secret_user, self.secret_key, 'PRIVATE KEY'):
                     self.assertNotIn(secret, blob)
 
+        # 1. Successful stage via CLI
         order_ok, _ = self._sign_order(self.staging_ca, self.staging_ca_key)
-        with patch('os.geteuid', return_value=0), \
-                patch.object(wildcard, 'CONFIG', self.config), patch.object(wildcard, 'STATE', self.state), \
-                patch.object(certificates, 'CONFIG', self.config), \
-                patch.object(certificates, 'order', side_effect=order_ok), \
-                patch.object(wildcard, 'read_dns_records', side_effect=self._wire_provider()), \
-                patch('wildcard.subprocess.run', side_effect=self._fake_dig_soa()), \
-                patch('sys.stdout', new_callable=io.StringIO) as out, \
-                patch('sys.stderr', new_callable=io.StringIO) as err:
-            rc = wildcard.main(['stage', ZONE])
-        self.assertEqual(rc, 0)
+        rc, stdout, stderr = run_cli(['stage', ZONE], order_fn=order_ok)
+        self.assertEqual(rc, 0, stdout)
         staging = self.state / 'wildcard' / ZONE / 'staging'
         saved_files = sorted((staging / 'dns').glob('*.json'))
         self.assertEqual(len(saved_files), 1)
-        assert_clean(out.getvalue() + err.getvalue() + (staging / 'outcome.json').read_text(), saved_files)
-        # Generated private key bytes must never appear in saved list or CLI output.
+        assert_clean(stdout + stderr + (staging / 'outcome.json').read_text(), saved_files)
         key_body = (staging / 'privkey.pem').read_text().splitlines()[1]
         self.assertNotIn(key_body, saved_files[0].read_text())
-        self.assertNotIn(key_body, out.getvalue())
+        self.assertNotIn(key_body, stdout)
 
         # 1b. Failed post-order DNS check via CLI also prints no credentials or keys.
         order_drop, _ = self._sign_order(self.staging_ca, self.staging_ca_key,
                                          on_order=lambda _s: current.__setitem__('rows', current['rows'][1:]))
-        with patch('os.geteuid', return_value=0), \
-                patch.object(wildcard, 'CONFIG', self.config), patch.object(wildcard, 'STATE', self.state), \
-                patch.object(certificates, 'CONFIG', self.config), \
-                patch.object(certificates, 'order', side_effect=order_drop), \
-                patch.object(wildcard, 'read_dns_records', side_effect=self._wire_provider()), \
-                patch('wildcard.subprocess.run', side_effect=self._fake_dig_soa()), \
-                patch('sys.stdout', new_callable=io.StringIO) as out, \
-                patch('sys.stderr', new_callable=io.StringIO) as err:
-            rc = wildcard.main(['stage', ZONE])
+        rc, stdout, stderr = run_cli(['stage', ZONE], order_fn=order_drop)
         self.assertEqual(rc, 1)
-        payload = json.loads(out.getvalue())
+        payload = json.loads(stdout)
         self.assertFalse(payload['ok'])
         self.assertIn('lost A @', payload['error'])
         self.assertIn('(saved: ', payload['error'])
         saved_files = sorted((staging / 'dns').glob('*.json'))
-        assert_clean(out.getvalue() + err.getvalue() + (staging / 'outcome.json').read_text(), saved_files)
+        assert_clean(stdout + stderr + (staging / 'outcome.json').read_text(), saved_files)
 
         # 2. Provider XML error echoing credentials is never printed or stored.
         self.provider.handler_fn = lambda form: (
@@ -1194,33 +1201,20 @@ class WildcardDnsListTests(unittest.TestCase):
             _namecheap_xml('example.com', [], status='ERROR',
                            errors=(f'Invalid ApiKey {self.secret_key} for ApiUser {self.secret_user}',)),
         )
-        with patch('os.geteuid', return_value=0), \
-                patch.object(wildcard, 'CONFIG', self.config), patch.object(wildcard, 'STATE', self.state), \
-                patch.object(certificates, 'CONFIG', self.config), \
-                patch.object(wildcard, 'read_dns_records', side_effect=self._wire_provider()), \
-                patch('wildcard.subprocess.run', side_effect=self._fake_dig_soa()), \
-                patch('sys.stdout', new_callable=io.StringIO) as out, \
-                patch('sys.stderr', new_callable=io.StringIO) as err:
-            rc = wildcard.main(['stage', ZONE])
+        rc, stdout, stderr = run_cli(['stage', ZONE])
         self.assertEqual(rc, 1)
-        self.assertEqual(json.loads(out.getvalue()), {'ok': False, 'error': 'dns record read failed'})
-        assert_clean(out.getvalue() + err.getvalue(), saved_files)
+        self.assertEqual(json.loads(stdout), {'ok': False, 'error': 'dns record read failed'})
+        assert_clean(stdout + stderr, saved_files)
 
         # 3. Provider HTTP 500 echoing credentials is never printed.
         self.provider.handler_fn = lambda form: (
             500, {'Content-Type': 'text/plain'},
             f'fatal {self.secret_user} {self.secret_key}'.encode(),
         )
-        with patch('os.geteuid', return_value=0), \
-                patch.object(wildcard, 'CONFIG', self.config), patch.object(wildcard, 'STATE', self.state), \
-                patch.object(certificates, 'CONFIG', self.config), \
-                patch.object(wildcard, 'read_dns_records', side_effect=self._wire_provider()), \
-                patch('wildcard.subprocess.run', side_effect=self._fake_dig_soa()), \
-                patch('sys.stdout', new_callable=io.StringIO) as out, \
-                patch('sys.stderr', new_callable=io.StringIO) as err:
-            rc = wildcard.main(['stage', ZONE])
+        rc, stdout, stderr = run_cli(['stage', ZONE])
         self.assertEqual(rc, 1)
-        assert_clean(out.getvalue() + err.getvalue(), saved_files)
+        self.assertEqual(json.loads(stdout), {'ok': False, 'error': 'dns record read failed'})
+        assert_clean(stdout + stderr, saved_files)
 
     def test_provider_security_guards_domain_lookup_and_client_ip(self):
         # Unsafe credentials permissions refused before provider or order call.
@@ -1261,12 +1255,14 @@ class WildcardDnsListTests(unittest.TestCase):
         creds = {'NAMECHEAP_API_USER': self.secret_user, 'NAMECHEAP_API_KEY': self.secret_key}
         with self.assertRaisesRegex(gateway.Refused, 'dns record read failed'):
             wildcard.read_dns_records(ZONE, self.tls_cfg, creds, domain='example.com',
-                                      api_url='http://127.0.0.1/xml.response', client_ip='192.0.2.10')
+                                      api_url='http://127.0.0.1/xml.response', ip_url=self.provider.ip_url,
+                                      opener=self.provider.opener)
 
         self.provider.handler_fn = lambda form: (307, {'Location': 'https://attacker.example/steal'}, b'')
         with self.assertRaisesRegex(gateway.Refused, 'dns record read failed'):
             wildcard.read_dns_records(ZONE, self.tls_cfg, creds, domain='example.com',
-                                      api_url=self.provider.url, client_ip='192.0.2.10', opener=self.provider.opener)
+                                      api_url=self.provider.url, ip_url=self.provider.ip_url,
+                                      opener=self.provider.opener)
 
         # XML security guards: DOCTYPE, wrong Domain, IsUsingOurDNS=false, Error element under Status=OK.
         for bad_xml, pattern in [
@@ -1287,25 +1283,19 @@ class WildcardDnsListTests(unittest.TestCase):
         ])
         self.assertEqual(wildcard.diff_dns_records(
             wildcard.parse_namecheap_hosts(xml1, 'example.com'),
-            wildcard.parse_namecheap_hosts(xml2, 'example.com')), {})
+            wildcard.parse_namecheap_hosts(xml2, 'example.com')), [])
 
-        # discover_client_ip uses public local IPv4 directly, or falls back to HTTPS echo when behind NAT.
-        fake_sock = Mock()
-        fake_sock.__enter__ = Mock(return_value=fake_sock)
-        fake_sock.__exit__ = Mock(return_value=False)
-        fake_sock.getsockname.return_value = ('93.184.216.34', 12345)
-        with patch('socket.getaddrinfo', return_value=[(2, 2, 17, '', ('93.184.216.34', 443))]), \
-                patch('socket.socket', return_value=fake_sock):
-            self.assertEqual(wildcard.discover_client_ip(echo_urls=()), '93.184.216.34')
-
-        fake_sock.getsockname.return_value = ('10.0.0.5', 12345)
-        fake_resp = Mock(status=200)
-        fake_resp.read.return_value = b'93.184.216.34\n'
-        fake_resp.__enter__ = Mock(return_value=fake_resp)
-        fake_resp.__exit__ = Mock(return_value=False)
-        fake_opener = Mock()
-        fake_opener.open.return_value = fake_resp
-        with patch('socket.getaddrinfo', return_value=[(2, 2, 17, '', ('93.184.216.34', 443))]), \
-                patch('socket.socket', return_value=fake_sock):
-            self.assertEqual(wildcard.discover_client_ip(opener=fake_opener, echo_urls=('https://api.ipify.org',)),
-                             '93.184.216.34')
+        # discover_client_ip uses Namecheap's getip endpoint (same as lego 5) and fails closed on bad replies.
+        self.assertEqual(wildcard.NAMECHEAP_IP_URL, 'https://dynamicdns.park-your-domain.com/getip')
+        self.assertEqual(wildcard.discover_client_ip(ip_url=self.provider.ip_url, opener=self.provider.opener),
+                         '192.0.2.10')
+        for bad_reply in [
+            (200, {}, b'not-an-ip\n'),
+            (200, {}, b'2001:db8::1\n'),
+            (302, {'Location': 'https://attacker.example/getip'}, b''),
+            (500, {}, b'192.0.2.10\n'),
+        ]:
+            self.provider.ip_reply = bad_reply
+            with self.subTest(bad_reply=bad_reply), self.assertRaisesRegex(gateway.Refused, 'dns client ip failed'):
+                wildcard.discover_client_ip(ip_url=self.provider.ip_url, opener=self.provider.opener)
+        self.provider.ip_reply = (200, {'Content-Type': 'text/plain'}, b'192.0.2.10\n')
