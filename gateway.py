@@ -100,14 +100,20 @@ def atomic(path, data):
 
 
 @contextlib.contextmanager
-def locked(path):
+def locked(path, *, skip_busy=False):
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, 'r+b'):
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
                 and not info.st_mode & 0o022, 'untrusted lock')
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield fd
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not skip_busy:
+                raise
+            yield None
+        else:
+            yield fd
 
 
 def health_path(value):

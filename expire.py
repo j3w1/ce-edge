@@ -8,8 +8,9 @@ from gateway import LOCK, locked
 from rpc import gateway
 
 if __name__ == '__main__':
-    with locked(LOCK):
-        edge = gateway()
-        if edge.pending.exists():
-            edge.rollback()
-        edge.expire()
+    with locked(LOCK, skip_busy=True) as lock_fd:
+        if lock_fd is not None:
+            edge = gateway()
+            if edge.pending.exists():
+                edge.rollback()
+            edge.expire()
