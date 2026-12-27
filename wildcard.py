@@ -1,7 +1,7 @@
 """Root-only wildcard certificate staging, live switch, revert and daily renewal."""
 import argparse
 from collections import Counter
-import http.client
+from http.client import HTTPException
 import ipaddress
 import json
 import os
@@ -56,7 +56,7 @@ def discover_client_ip(*, ip_url=NAMECHEAP_IP_URL, opener=None):
             return str(ipaddress.IPv4Address(raw.decode('ascii').strip()))
     except Refused:
         raise
-    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
+    except (OSError, urllib.error.URLError, HTTPException, ValueError):
         raise Refused('dns client ip failed') from None
 
 
@@ -170,20 +170,20 @@ def read_dns_records(zone, cfg, creds, *, domain=None, api_url=NAMECHEAP_URL, ip
     require(urllib.parse.urlparse(api_url).scheme == 'https', 'dns record read failed')
     require(isinstance(creds, dict) and set(creds) == {'NAMECHEAP_API_USER', 'NAMECHEAP_API_KEY'}
             and all(isinstance(v, str) and v for v in creds.values()), 'invalid credentials')
-    http = opener or _https_opener()
+    client = opener or _https_opener()
     body = urllib.parse.urlencode({
         'ApiUser': creds['NAMECHEAP_API_USER'], 'ApiKey': creds['NAMECHEAP_API_KEY'],
-        'UserName': creds['NAMECHEAP_API_USER'], 'ClientIp': discover_client_ip(ip_url=ip_url, opener=http),
+        'UserName': creds['NAMECHEAP_API_USER'], 'ClientIp': discover_client_ip(ip_url=ip_url, opener=client),
         'Command': 'namecheap.domains.dns.getHosts', 'SLD': sld, 'TLD': tld,
     }).encode('utf-8')
     req = urllib.request.Request(api_url, data=body, method='POST',
                                  headers={'Content-Type': 'application/x-www-form-urlencoded'})
     try:
-        with http.open(req, timeout=30) as resp:
+        with client.open(req, timeout=30) as resp:
             require(resp.status == 200 and len(raw := resp.read(DNS_LIMIT + 1)) <= DNS_LIMIT, 'dns record read failed')
     except Refused:
         raise
-    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
+    except (OSError, urllib.error.URLError, HTTPException, ValueError):
         raise Refused('dns record read failed') from None
     return parse_namecheap_hosts(raw, target_domain)
 
