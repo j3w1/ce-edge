@@ -25,15 +25,27 @@ case "$*" in
         if [[ "$SCENARIO" == retry-foreign ]]; then run=124; fi
         printf '[[{"id":27,"tag_name":"v0.1.1","draft":true,"body":"SHA256 %s\\n\\n<!-- Cut release run %s -->"}]]\n' \
           "$DIGEST" "$run" ;;
+      interrupted-upload)
+        if [[ -e draft ]]; then
+          jq -nc --rawfile body notes '[[{id:27,tag_name:env.TAG,draft:true,body:$body}]]'
+        else
+          echo '[[]]'
+        fi ;;
       downgrade) echo '[[{"tag_name":"v0.1.2","draft":false,"prerelease":false}]]' ;;
       *) echo '[[]]' ;;
     esac ;;
   *'/git/refs '*)
     if [[ "$SCENARIO" == collision ]]; then exit 1; fi ;;
-  'api -X POST repos/example/gateway/releases '*) touch draft; echo '{"id":27}' ;;
+  'api -X POST repos/example/gateway/releases '*)
+    for field in "$@"; do
+      if [[ "$field" == body=* ]]; then printf '%s' "${field#body=}" > notes; fi
+    done
+    touch draft
+    echo '{"id":27}' ;;
   *'/git/ref/tags/'*)
     if [[ "$SCENARIO" == moved && -e promoted ]]; then echo moved; else echo "$SHA"; fi ;;
   'api -X PATCH '*) rm -f draft; touch promoted ;;
+  'api -X DELETE repos/example/gateway/releases/assets/43') rm starter ;;
   *'/releases/latest --jq .id') echo 27 ;;
   *'/releases/latest')
     if [[ "$SCENARIO" == swapped ]]; then DIGEST=changed; fi
@@ -45,8 +57,14 @@ case "$*" in
     if [[ "$SCENARIO" == replaced ]]; then DIGEST=changed; fi
     assets=$(printf '[{"id":42,"name":"%s","digest":"sha256:%s"}]' "$FILE" "$DIGEST")
     if [[ -e draft && ! -e uploaded ]]; then assets='[]'; fi
-    printf '{"id":27,"tag_name":"%s","draft":%s,"prerelease":true,"assets":%s,"body":"SHA256 %s\\n\\n<!-- Cut release run %s -->"}\n' \
-      "$TAG" "$draft" "$assets" "$EXPECTED_DIGEST" "$GITHUB_RUN_ID" ;;
+    if [[ -e starter ]]; then
+      assets=$(printf '[{"id":43,"name":"%s","state":"starter","size":0,"digest":null}]' "$FILE")
+    fi
+    if [[ ! -e notes ]]; then
+      printf 'SHA256 %s\n\n<!-- Cut release run %s -->' "$EXPECTED_DIGEST" "$GITHUB_RUN_ID" > notes
+    fi
+    jq -nc --argjson draft "$draft" --argjson assets "$assets" --rawfile body notes \
+      '{id:27,tag_name:env.TAG,draft:$draft,prerelease:true,assets:$assets,body:$body}' ;;
   *) echo "Unexpected gh call $*" >&2; exit 2 ;;
 esac
 '''
@@ -57,6 +75,11 @@ echo "curl $*" >> calls
 [[ "${@: -1}" == "https://uploads.github.com/repos/example/gateway/releases/27/assets?name=$FILE" ]]
 read -r header
 [[ "$header" == 'header = "Authorization: Bearer fixture-token"' ]]
+if [[ "$SCENARIO" == interrupted-upload && "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+  touch starter
+  echo '502 Bad Gateway' >&2
+  exit 22
+fi
 touch uploaded
 '''
 
@@ -79,7 +102,7 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertIn('actions/attest-build-provenance@', CUT.read_text())
         self.assertIn('gh attestation verify', SHIP.read_text())
 
-    def run_publication(self, workflow, scenario):
+    def run_publication(self, workflow, scenario, rerun=False):
         script = textwrap.dedent(workflow.read_text().rsplit('run: |\n', 1)[1])
         with tempfile.TemporaryDirectory() as folder:
             gh = Path(folder) / 'gh'
@@ -98,6 +121,11 @@ class ReleaseWorkflows(unittest.TestCase):
             env['SNAPSHOT'] = hashlib.sha256(raw.encode()).hexdigest() + '  -'
             proc = subprocess.run(['bash', '-eo', 'pipefail', '-c', script],
                                   cwd=folder, env=env, text=True, capture_output=True)
+            if rerun:
+                self.assertIn('502 Bad Gateway', proc.stderr)
+                self.assertNotEqual(proc.returncode, 0)
+                env['GITHUB_RUN_ATTEMPT'] = '2'
+                proc = subprocess.run(proc.args, cwd=folder, env=env, text=True, capture_output=True)
             return proc, (Path(folder) / 'calls').read_text()
 
     def publication(self, workflow, scenario):
@@ -149,3 +177,11 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertIn("Could not identify this run's release", proc.stderr)
         self.assertNotIn('PATCH', calls)
         self.assertNotIn('curl ', calls)
+
+    def test_cut_recovers_from_a_failed_upload_that_left_a_starter_asset(self):
+        proc, calls = self.run_publication(CUT, 'interrupted-upload', rerun=True)
+        self.assertEqual(proc.returncode, 0, (proc.stderr, calls))
+        self.assertEqual(calls.count('api -X POST repos/example/gateway/releases '), 1)
+        self.assertEqual(calls.count('api -X DELETE repos/example/gateway/releases/assets/43\n'), 1)
+        self.assertEqual(calls.count('curl '), 2)
+        self.assertEqual(calls.count('PATCH repos/example/gateway/releases/27 '), 1)
