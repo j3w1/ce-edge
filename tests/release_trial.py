@@ -356,6 +356,7 @@ def last_gateway():
         output, _ = delayed.communicate(json.dumps(restore).encode(), timeout=10)
         reply = json.loads(output)
         assert delayed.returncode == 0 and reply['ok'] is False, reply
+        assert reply['error'] == 'interrupted', reply
         assert state() == remaining and not rollback.exists()
     try:
         with socket.create_connection(('127.0.0.1', 443), timeout=5) as sock, \

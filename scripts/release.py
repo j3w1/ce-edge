@@ -170,6 +170,10 @@ def restore(record, receipt):
             raise SystemExit(f'Cannot remove the last gateway. Live routes: {names}. '
                              'Run ce-edge list --json on the client. Have the owners remove the routes '
                              'before retrying scripts/undo.py.')
+        # Retire outstanding RPCs under the lock before dismantling the
+        # last installation, even if undo itself stops halfway through.
+        if before['files']['rpc.py'] is None and FILES['rpc.py'].exists():
+            atomic(FILES['rpc.py'], None)
         if before['fresh'] and read(ROUTES) == EMPTY:
             atomic(ROUTES, None)
         run('systemctl', 'daemon-reload')

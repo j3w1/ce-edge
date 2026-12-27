@@ -41,6 +41,8 @@ After an interruption, even after reboot, run `scripts/undo.py` as root from the
 - If a normal route change was interrupted, undo names the affected route and lists current routes. Run `python3 -I expire.py` as root from the verified package to recover the write and sweep expired previews, even if the timer is stopped. Then retry `scripts/undo.py`. Undo handles the installer's own interrupted test directly.
 - If removing the last gateway would leave live routes unmanaged, undo lists their names and keeps the gateway, timer and recovery records. This also applies after a failed repeat test. Run `ce-edge list --json` on the client. Have each owner review and remove their routes with `ce-edge remove NAME`, following the site approval procedure where required. Then retry `scripts/undo.py`.
 
+A route request still reading input when the gateway program is replaced or removed cannot write through the old program. If it reports `interrupted`, check the route list on the current installation before retrying.
+
 During an update the pending record keeps the previous receipt until the new one is durable. If the trial is interrupted, undo checks that the HTTPS listener rejects the test name before clearing that record. If the listener still answers, correct the reload problem and run undo again. Leave the recovery files in place. Undo preserves unrelated sites added or edited since installation.
 
 ## Caller contract
