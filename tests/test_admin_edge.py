@@ -303,7 +303,7 @@ class Client(unittest.TestCase):
         conflict.write_bytes(manual)
         pending = self.edge.pending.read_bytes()
         interrupted_registry = self.registry.read_bytes()
-        self.effects.reset_mock()
+        self.effects.reload.reset_mock()
 
         with self.assertRaisesRegex(Refused, 'door drift'):
             self.edge.rollback()
