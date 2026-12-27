@@ -147,10 +147,22 @@ def summary(names, check=False, *, refs=None):
         return dict(active=observe(active, base + '.timer'),
                     last_success=observe(last_success, base + '.service'))
 
+    def managed_wildcard():
+        try:
+            import wildcard
+        except ImportError:
+            return None, None
+        return wildcard.active_wildcard()
+
     paths = observe(load_paths, read, CONFIG) or {}
-    wildcard = paths.get('wildcard_certificate')
+    wildcard_cert = paths.get('wildcard_certificate')
     renewal_timer = paths.get('renewal_timer')
     renewal_base = None if renewal_timer is None else renewal_timer.removesuffix('.timer')
+    managed = observe(managed_wildcard)
+    if managed is None:
+        wildcard_cert = renewal_base = None
+    elif managed[1] is not None:
+        wildcard_cert, renewal_base = managed
 
     return dict(version=observe(version),
                 nginx_running=observe(active, 'nginx.service'),
@@ -158,7 +170,7 @@ def summary(names, check=False, *, refs=None):
                 certificates=None if names is None else [
                     dict(hostname=name, expires_at=observe(end_date, CONFIG / 'certs' / (refs or {}).get(name, name) / 'fullchain.pem', name))
                     for name in names],
-                wildcard_expires_at=None if wildcard is None else observe(end_date, wildcard),
+                wildcard_expires_at=None if wildcard_cert is None else observe(end_date, wildcard_cert),
                 renewal=timer(renewal_base), expiry=timer('gateway-expire'),
                 firewall_loaded=observe(firewall_loaded),
                 kernel_restart_pending=observe(kernel_pending))

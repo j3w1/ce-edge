@@ -66,9 +66,10 @@ class Effects:
         self.observe(dict(hostname=name, confirm=True, expected=digest(previous) if previous else None))
 
     def observe(self, query):
-        name, expected = hostname(query['hostname']), query['expected']
+        name, expected, cert = hostname(query['hostname']), query.get('expected'), query.get('certificate')
         confirm = query.get('confirm', False)
-        path = '/.well-known/gateway-configuration' if confirm else health_path(query['health_path'])
+        path = None if cert is not None else (
+            '/.well-known/gateway-configuration' if confirm else health_path(query['health_path']))
         ctx = self.context or ssl.create_default_context()
         # After reload the previous nginx workers can still answer briefly.
         for attempt in range(4):
@@ -77,6 +78,10 @@ class Effects:
             try:
                 with socket.create_connection(('127.0.0.1', 443), timeout=5) as sock, \
                         closing(ctx.wrap_socket(sock, server_hostname=name)) as tls:
+                    if cert is not None:
+                        if tls.getpeercert(binary_form=True) == cert:
+                            return
+                        continue
                     if expected is None:
                         continue
                     tls.sendall(f'GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n'.encode())
@@ -86,7 +91,7 @@ class Effects:
                         if healthy and res.getheader('X-Gateway-Route') == expected:
                             return
             except ssl.SSLError as exc:
-                if expected is None and getattr(exc, 'reason', None) == 'TLSV1_UNRECOGNIZED_NAME':
+                if cert is None and expected is None and getattr(exc, 'reason', None) == 'TLSV1_UNRECOGNIZED_NAME':
                     return
             except (OSError, http.client.HTTPException):
                 pass
