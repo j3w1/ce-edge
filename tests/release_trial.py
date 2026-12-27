@@ -420,7 +420,7 @@ def wildcard_undo_guard():
     cert_link.unlink()
     os.symlink(str(current), cert_link)
     (live / 'switched.json').write_text(json.dumps(
-        {'zone': zone, 'certificate': zone, 'previous': {'link': str(legacy)}}))
+        {'zone': zone, 'certificate': zone, 'previous': str(legacy)}))
     Path('/root/wildcard-enabled').touch()
     Path('/run/wildcard-active').touch()
 

@@ -236,87 +236,101 @@ class WildcardTests(unittest.TestCase):
                                 route_lock=self.route_lock, effects=Mock(), ca=self.live_ca)
             order_fn.assert_not_called()
 
-    def test_switch_rollback_on_failures_for_symlink_and_regular_dir(self):
-        for layout in ('symlink', 'dir-files'):
-            with self.subTest(layout=layout):
-                cert_target = self.certs / CERT_ID
-                if cert_target.is_symlink():
-                    cert_target.unlink()
-                if layout == 'symlink':
-                    os.symlink(str(self.legacy), cert_target)
-                    saved = [self.fingerprint(cert_target), self.fingerprint(self.legacy / 'fullchain.pem'),
-                             self.fingerprint(self.legacy / 'privkey.pem')]
-                else:
+    def test_switch_refuses_non_symlink_and_rolls_back_on_failures(self):
+        cert_target = self.certs / CERT_ID
+        cert_target.unlink()
+        # Real directory and regular file are refused before ordering.
+        for kind in ('dir', 'file'):
+            with self.subTest(rejected=kind):
+                if kind == 'dir':
                     issue_pair(cert_target, self.live_ca, self.live_ca_key, days=5)
-                    saved = [self.fingerprint(cert_target / 'fullchain.pem'),
-                             self.fingerprint(cert_target / 'privkey.pem')]
-                old_chain_bytes = (cert_target / 'fullchain.pem').read_bytes()
-                old_key_bytes = (cert_target / 'privkey.pem').read_bytes()
-
-                # 1. Failed order (error, wrong SAN, wrong key, untrusted CA)
-                for label, kw in [
-                    ('order-error', dict(fail=gateway.Refused('order failed'))),
-                    ('missing-bare', dict(extra_san='DNS:*.' + ZONE)),
-                    ('extra-san', dict(extra_san=f'DNS:{ZONE},DNS:*.{ZONE},DNS:extra.example.com')),
-                    ('wrong-key', dict(use_other_key=True)),
-                    ('untrusted-ca', dict(ca_override=(self.staging_ca, self.staging_ca_key))),
-                ]:
-                    ca_pair = kw.pop('ca_override', (self.live_ca, self.live_ca_key))
-                    order_fn, _ = self.fake_order(*ca_pair, **kw)
-                    effects = Mock()
-                    with self.subTest(case=label), \
-                            patch.object(certificates, 'settings', return_value=self.tls_cfg), \
-                            patch.object(certificates, 'order', side_effect=order_fn), \
-                            self.assertRaises(gateway.Refused):
-                        wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
-                                        route_lock=self.route_lock, effects=effects, ca=self.live_ca)
-                    effects.test.assert_not_called()
-                    effects.reload.assert_not_called()
-                    effects.set_timer.assert_not_called()
-                    self.assertEqual((cert_target / 'fullchain.pem').read_bytes(), old_chain_bytes)
-                    self.assertEqual((cert_target / 'privkey.pem').read_bytes(), old_key_bytes)
-
-                # 2. Failed nginx -t never calls reload or timer and restores previous target
-                order_fn, _ = self.fake_order(self.live_ca, self.live_ca_key, days=60)
-                effects = Mock()
-                effects.test.side_effect = [RuntimeError('nginx -t failed'), None]
-                with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
-                        patch.object(certificates, 'order', side_effect=order_fn), \
-                        self.assertRaisesRegex(RuntimeError, 'nginx -t failed'):
-                    wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
-                                    route_lock=self.route_lock, effects=effects, ca=self.live_ca)
-                effects.reload.assert_not_called()
-                effects.set_timer.assert_not_called()
-                self.assertEqual((cert_target / 'fullchain.pem').read_bytes(), old_chain_bytes)
-                self.assertEqual((cert_target / 'privkey.pem').read_bytes(), old_key_bytes)
-                if layout == 'symlink':
-                    self.assertEqual(os.readlink(cert_target), str(self.legacy))
-                    self.assertEqual([self.fingerprint(self.legacy / 'fullchain.pem'),
-                                      self.fingerprint(self.legacy / 'privkey.pem')], saved[1:])
                 else:
-                    self.assertFalse((cert_target / 'fullchain.pem').is_symlink())
-                    self.assertFalse((cert_target / 'privkey.pem').is_symlink())
-                    self.assertEqual(stat.S_IMODE((cert_target / 'privkey.pem').lstat().st_mode), 0o600)
-
-                # 3. Failed reload restores previous target and never enables timer
-                order_fn, _ = self.fake_order(self.live_ca, self.live_ca_key, days=60)
-                effects = Mock()
-                effects.reload.side_effect = [RuntimeError('reload failed'), None]
-                with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
-                        patch.object(certificates, 'order', side_effect=order_fn), \
-                        self.assertRaisesRegex(RuntimeError, 'reload failed'):
+                    cert_target.write_text('not a symlink')
+                with patch.object(certificates, 'order') as order_fn, \
+                        self.assertRaisesRegex(gateway.Refused, 'certificate path must be a symlink'):
                     wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
-                                    route_lock=self.route_lock, effects=effects, ca=self.live_ca)
-                effects.set_timer.assert_not_called()
-                self.assertEqual((cert_target / 'fullchain.pem').read_bytes(), old_chain_bytes)
-                self.assertEqual((cert_target / 'privkey.pem').read_bytes(), old_key_bytes)
-                self.assertFalse((self.state / 'wildcard' / ZONE / 'live' / 'switched.json').exists())
-
-                # Clean up regular dir for next subtest
-                if layout == 'dir-files':
+                                    route_lock=self.route_lock, effects=Mock(), ca=self.live_ca)
+                order_fn.assert_not_called()
+                if kind == 'dir':
                     for p in cert_target.iterdir():
                         p.unlink()
                     cert_target.rmdir()
+                else:
+                    cert_target.unlink()
+
+        os.symlink(str(self.legacy), cert_target)
+        saved = [self.fingerprint(cert_target), self.fingerprint(self.legacy / 'fullchain.pem'),
+                 self.fingerprint(self.legacy / 'privkey.pem')]
+        old_chain_bytes = (cert_target / 'fullchain.pem').read_bytes()
+        old_key_bytes = (cert_target / 'privkey.pem').read_bytes()
+
+        # 1. Failed order (error, wrong SAN, wrong key, untrusted CA)
+        for label, kw in [
+            ('order-error', dict(fail=gateway.Refused('order failed'))),
+            ('missing-bare', dict(extra_san='DNS:*.' + ZONE)),
+            ('extra-san', dict(extra_san=f'DNS:{ZONE},DNS:*.{ZONE},DNS:extra.example.com')),
+            ('wrong-key', dict(use_other_key=True)),
+            ('untrusted-ca', dict(ca_override=(self.staging_ca, self.staging_ca_key))),
+        ]:
+            ca_pair = kw.pop('ca_override', (self.live_ca, self.live_ca_key))
+            order_fn, _ = self.fake_order(*ca_pair, **kw)
+            effects = Mock()
+            with self.subTest(case=label), \
+                    patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                    patch.object(certificates, 'order', side_effect=order_fn), \
+                    self.assertRaises(gateway.Refused):
+                wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                                route_lock=self.route_lock, effects=effects, ca=self.live_ca)
+            effects.test.assert_not_called()
+            effects.reload.assert_not_called()
+            effects.set_timer.assert_not_called()
+            self.assertEqual((cert_target / 'fullchain.pem').read_bytes(), old_chain_bytes)
+            self.assertEqual((cert_target / 'privkey.pem').read_bytes(), old_key_bytes)
+
+        # 2. Failed nginx -t never calls reload or timer and restores previous symlink
+        order_fn, _ = self.fake_order(self.live_ca, self.live_ca_key, days=60)
+        effects = Mock()
+        effects.test.side_effect = [RuntimeError('nginx -t failed'), None]
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=order_fn), \
+                self.assertRaisesRegex(RuntimeError, 'nginx -t failed'):
+            wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=effects, ca=self.live_ca)
+        effects.reload.assert_not_called()
+        effects.set_timer.assert_not_called()
+        self.assertEqual(os.readlink(cert_target), str(self.legacy))
+        self.assertEqual([self.fingerprint(self.legacy / 'fullchain.pem'),
+                          self.fingerprint(self.legacy / 'privkey.pem')], saved[1:])
+
+        # 3. Failed reload restores previous symlink and never enables timer
+        order_fn, _ = self.fake_order(self.live_ca, self.live_ca_key, days=60)
+        effects = Mock()
+        effects.reload.side_effect = [RuntimeError('reload failed'), None]
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=order_fn), \
+                self.assertRaisesRegex(RuntimeError, 'reload failed'):
+            wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=effects, ca=self.live_ca)
+        effects.set_timer.assert_not_called()
+        self.assertEqual(os.readlink(cert_target), str(self.legacy))
+        self.assertFalse((self.state / 'wildcard' / ZONE / 'live' / 'switched.json').exists())
+
+        # 4. rpc.Effects.observe verifies served certificate DER and rejects mismatch or unrecognized name.
+        import ssl
+        from unittest.mock import MagicMock
+        ctx = MagicMock()
+        live = wildcard.Nginx(context=ctx)
+        with patch('socket.create_connection'), patch('time.sleep'):
+            ctx.wrap_socket.return_value.getpeercert.return_value = b'expected-der'
+            live.verify_served('demo.' + ZONE, b'expected-der')
+            ctx.wrap_socket.return_value.getpeercert.return_value = b'old-der'
+            with self.assertRaisesRegex(gateway.Refused, 'gateway test failed'):
+                live.verify_served('demo.' + ZONE, b'expected-der')
+            alert = ssl.SSLError()
+            alert.reason = 'TLSV1_UNRECOGNIZED_NAME'
+            ctx.wrap_socket.side_effect = alert
+            with self.assertRaisesRegex(gateway.Refused, 'gateway test failed'):
+                live.verify_served('demo.' + ZONE, b'expected-der')
 
     def test_pending_route_rollback_blocks_before_ordering(self):
         gateway.atomic(self.state / 'rollback.json', b'{}\n')
