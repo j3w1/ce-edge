@@ -24,7 +24,7 @@ Extract the verified archive in a new root-controlled directory. In its top-leve
 
 ### Install or update the gateway
 
-Prepare the [grants](#authority), certificates and [nginx listener](#changes-and-recovery) first. Use a running nginx with the connection map and default rejection already configured. Reserve an unused preview name and a reachable HTTP target granted to it. The listener must reject that name with an unknown-name TLS alert before the test. Check that no wildcard site answers for it. The test briefly exposes that target through the public listener. Set `NAME` and `TARGET` to those values. Run these commands as root from the verified package, stopping on any error.
+Prepare the [grants](#authority), [path settings](#path-settings), certificates and [nginx listener](#changes-and-recovery) first. Use a running nginx with the connection map and default rejection already configured. Reserve an unused preview name and a reachable HTTP target granted to it. The listener must reject that name with an unknown-name TLS alert before the test. Check that no wildcard site answers for it. The test briefly exposes that target through the public listener. Set `NAME` and `TARGET` to those values. Run these commands as root from the verified package, stopping on any error.
 
 ```sh
 scripts/install.py
@@ -32,7 +32,7 @@ scripts/check.py
 scripts/switch-on.py "$NAME" "$TARGET"
 ```
 
-Install stages the gateway files without changing the active program. Check verifies checksums, Python syntax and nginx configuration. Switch-on holds the route lock from backup through the final check. It updates the gateway program and expiry timer and runs `try.py` to open, test and remove the preview. The test reserves its name only in a copy of the registry, so it works even when all 256 live slots are taken. It leaves route history, deadlines, caller keys, SSH, the firewall, other sites, the client and the private listener alone.
+Install stages the gateway files without changing the active program. Check verifies checksums, Python syntax, `/etc/ce-edge/paths.json` and nginx configuration, refusing before activation if `tls_lock` is missing or invalid and noting when optional wildcard or renewal settings are unset. Switch-on holds the route lock from backup through the final check. It updates the gateway program and expiry timer and runs `try.py` to open, test and remove the preview. The test reserves its name only in a copy of the registry, so it works even when all 256 live slots are taken. It leaves route history, deadlines, caller keys, SSH, the firewall, other sites, the client and the private listener alone.
 
 To repeat the live test, run `scripts/try.py "$NAME" "$TARGET"`. A failed activation or live test triggers undo.
 
@@ -118,7 +118,7 @@ For a permanent site, review the full `--check` plan. Only after the gateway own
 
 ## Reading gateway status
 
-The summary reads the installed numeric version from `/usr/local/lib/ce-edge/VERSION`, nginx state and configuration, local certificate end dates, the loaded gateway firewall table and the running kernel's modules. The optional legacy wildcard checks read `/var/lib/ce-dev-tls/live/current/fullchain.pem` and `ce-dev-tls.timer`. The expiry check covers only previews managed by `gateway-expire.timer`. The most recent successful service completion comes from a fixed service-manager journal query. Missing evidence stays null. No diagnostic text, peer addresses or certificate contents are returned.
+The summary reads the installed numeric version from `/usr/local/lib/ce-edge/VERSION`, nginx state and configuration, local certificate end dates, the loaded gateway firewall table and the running kernel's modules. Optional wildcard certificate and renewal checks read `wildcard_certificate` and `renewal_timer` (checking that `.timer` unit and its matching `.service` unit) from `/etc/ce-edge/paths.json`; when either key is unset, or when `/etc/ce-edge/paths.json` is missing or invalid, the summary reports null without probing it. The expiry check covers only previews managed by `gateway-expire.timer`. The most recent successful service completion comes from a fixed service-manager journal query. Missing evidence stays null. No diagnostic text, peer addresses or certificate contents are returned.
 
 ## Changes and recovery
 
@@ -146,9 +146,25 @@ Each `/etc/ce-edge/door.d/*.json` describes a single host, for example
 
 The gateway refuses a private addition or restoration if another drop-in already names that host. If interrupted recovery reports `door drift`, compare the drop-ins for the name in `rollback.json`, resolve the duplicate and retry recovery. The gateway leaves the snapshot and conflicting drop-in in place. The route writer needs an atomic, root-controlled view of this same drop-in directory on the service host. A separate host needs that integration before activating private routes. Mount or transfer of private configuration is outside this build. Keep the TLS keys on the service host and separate the private listener from the public nginx bind.
 
-The grant's private names form the signing allowlist. Generate the key at the caller and send a signed P-256 CSR with an empty subject or the matching CN and only one DNS SAN. The signer uses lego 5 under `/run/ce-dev-tls.lock`, checks the configured resolvers with dig and verifies the resulting public key, exact name, trust and remaining validity with OpenSSL. Each name has its own order store and phase marker under `/var/lib/ce-edge/signer`. The requester receives the chain and handles renewal and installation of the matching pair. A check does no ordering.
+The grant's private names form the signing allowlist. Generate the key at the caller and send a signed P-256 CSR with an empty subject or the matching CN and only one DNS SAN. The signer uses lego 5 under the required `tls_lock` path from `/etc/ce-edge/paths.json`, checks the configured resolvers with dig and verifies the resulting public key, exact name, trust and remaining validity with OpenSSL. Each name has its own order store and phase marker under `/var/lib/ce-edge/signer`. The requester receives the chain and handles renewal and installation of the matching pair. A check does no ordering.
 
-Use `/etc/ce-edge/tls.json` with an `email` and one to three `resolvers` such as `["192.0.2.53:53"]`. Supply only `NAMECHEAP_API_USER` and `NAMECHEAP_API_KEY` in a root-owned mode 0600 `/etc/ce-edge/credentials.json` outside the source tree. DNS credentials stay on the signer.
+Use `/etc/ce-edge/tls.json` with only `email` and one to three `resolvers` such as `["192.0.2.53:53"]` so undoing an update to an earlier release keeps signing working. Supply only `NAMECHEAP_API_USER` and `NAMECHEAP_API_KEY` in a root-owned mode 0600 `/etc/ce-edge/credentials.json` outside the source tree. DNS credentials stay on the signer.
+
+### Path settings
+
+Configure `/etc/ce-edge/paths.json` as a root-owned regular file unwritable by callers. Unknown keys are rejected.
+
+```json
+{
+  "tls_lock": "/run/example-tls.lock",
+  "wildcard_certificate": "/etc/ce-edge/certs/wildcard.example.com/fullchain.pem",
+  "renewal_timer": "example-tls.timer"
+}
+```
+
+- `tls_lock` (required, no default): absolute path under `/run/` ending in `.lock` used by `cert.sign` and `ce-edge-wildcard` so TLS writers share one lock on the host. Both refuse when this file or key is missing or malformed, and `scripts/check.py` and `scripts/switch-on.py` refuse before activating an update.
+- `wildcard_certificate` (optional, default null): absolute `.pem` or `.crt` path probed for `wildcard_expires_at` in `edge.health`. Leave unset or null to skip wildcard probing.
+- `renewal_timer` (optional, default null): systemd `.timer` unit name probed for `renewal` in `edge.health` (its matching `.service` unit is queried for `last_success`). Leave unset or null to skip renewal probing.
 
 ### Wildcard certificate renewal
 

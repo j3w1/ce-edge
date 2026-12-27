@@ -68,10 +68,12 @@ class WildcardTests(unittest.TestCase):
         self.certs = self.config / 'certs'
         self.legacy = self.root / 'legacy' / 'current'
         self.sites = self.root / 'sites'
+        self.configured_lock = Path('/run/example-tls.lock')
         self.lock = self.root / 'tls.lock'
         self.route_lock = self.root / 'route.lock'
         for d in (self.config, self.state, self.certs, self.sites):
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.enterContext(patch.object(wildcard, 'locked', side_effect=self._redirect_lock))
 
         self.live_ca, self.live_ca_key = make_ca(self.root, 'Live CA')
         self.staging_ca, self.staging_ca_key = make_ca(self.root, 'Staging CA')
@@ -84,9 +86,9 @@ class WildcardTests(unittest.TestCase):
         }
         gateway.atomic(self.config / 'grants.json', gateway.encode(self.grants))
         gateway.atomic(self.config / 'paths.json', gateway.encode({
-            'tls_lock': str(self.lock),
-            'wildcard_certificate': str(self.certs / CERT_ID / 'fullchain.pem'),
-            'renewal_timer': 'gateway-wildcard',
+            'tls_lock': str(self.configured_lock),
+            'wildcard_certificate': str(self.legacy / 'fullchain.pem'),
+            'renewal_timer': 'legacy-tls.timer',
         }))
         self.tls_cfg = {'email': 'admin@example.com', 'resolvers': ['192.0.2.53:53']}
         gateway.atomic(self.config / 'tls.json', gateway.encode(self.tls_cfg))
@@ -95,6 +97,9 @@ class WildcardTests(unittest.TestCase):
         os.symlink(str(self.legacy), self.certs / CERT_ID)
         self.unmanaged = self.sites / '10-site.conf'
         self.unmanaged.write_text('server { listen 80; server_name site.example.com; return 204; }\n')
+
+    def _redirect_lock(self, path, **kw):
+        return gateway.locked(self.lock if path == self.configured_lock else path, **kw)
 
     def fingerprint(self, path):
         info = path.lstat()
@@ -139,12 +144,12 @@ class WildcardTests(unittest.TestCase):
         stage_fn.assert_not_called()
 
     def test_paths_lock_required_without_default(self):
-        self.assertEqual(wildcard.tls_lock_path(self.config), self.lock)
+        self.assertEqual(wildcard.tls_lock_path(self.config), self.configured_lock)
         (self.config / 'paths.json').unlink()
-        with self.assertRaisesRegex(gateway.Refused, 'paths config missing'):
+        with self.assertRaisesRegex(gateway.Refused, r'paths\.json: missing'):
             wildcard.tls_lock_path(self.config)
-        for bad in [{}, {'tls_lock': ''}, {'tls_lock': 'relative.lock'},
-                    {'tls_lock': '/run/../etc/shadow'}, {'tls_lock': str(self.lock), 'extra': 1}]:
+        for bad in [{}, {'tls_lock': ''}, {'tls_lock': 'relative.lock'}, {'tls_lock': '/tmp/bad.lock'},
+                    {'tls_lock': '/run/../etc/shadow'}, {'tls_lock': str(self.configured_lock), 'extra': 1}]:
             gateway.atomic(self.config / 'paths.json', gateway.encode(bad))
             with self.subTest(bad=bad), self.assertRaises(gateway.Refused):
                 wildcard.tls_lock_path(self.config)
@@ -434,10 +439,9 @@ class WildcardTests(unittest.TestCase):
                 raise OSError
 
             with patch.object(wildcard, 'STATE', self.state), patch.object(wildcard, 'CONFIG', self.config), \
-                    patch.object(health, 'WILDCARD', self.legacy / 'fullchain.pem'), \
                     patch.object(health, 'CONFIG', self.config), \
+                    patch.object(health, 'VERSION', self.root / 'missing-version'), \
                     patch.object(health, 'command', side_effect=run_cmd), \
-                    patch.object(health, 'read', side_effect=OSError), \
                     patch.object(health, 'kernel_pending', return_value=None):
                 return health.summary(['demo.' + ZONE], refs={'demo.' + ZONE: CERT_ID})
 

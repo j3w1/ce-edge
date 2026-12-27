@@ -366,7 +366,8 @@ http {{
         old_csr.unlink()
         os.symlink(str(legacy_dir), certs_dir / cert_id)
 
-        tls_lock = self.root / 'shared-tls.lock'
+        tls_lock = Path(f'/run/ce-edge-hosted-{os.getpid()}.lock')
+        self.addCleanup(tls_lock.unlink, missing_ok=True)
         route_lock = self.root / 'route.lock'
         grants = {
             '*.' + zone: dict(kind='preview', owner='team', host='127.0.0.1',
@@ -375,8 +376,8 @@ http {{
         gateway.atomic(config_dir / 'grants.json', gateway.encode(grants))
         gateway.atomic(config_dir / 'paths.json', gateway.encode({
             'tls_lock': str(tls_lock),
-            'wildcard_certificate': str(certs_dir / cert_id / 'fullchain.pem'),
-            'renewal_timer': 'gateway-wildcard',
+            'wildcard_certificate': str(legacy_dir / 'fullchain.pem'),
+            'renewal_timer': 'legacy-tls.timer',
         }))
         tls_cfg = {'email': 'admin@example.com', 'resolvers': ['192.0.2.53:53']}
         gateway.atomic(config_dir / 'tls.json', gateway.encode(tls_cfg))

@@ -6,10 +6,9 @@ import re
 import ssl
 import subprocess
 
-from gateway import CONFIG, read
+from gateway import CONFIG, load_paths, read
 
 VERSION = Path('/usr/local/lib/ce-edge/VERSION')
-WILDCARD = Path('/var/lib/ce-dev-tls/live/current/fullchain.pem')
 UNIT_SUCCESS = '7ad2d189f7e94e70a38c781354912448'
 
 
@@ -143,11 +142,19 @@ def summary(names, check=False, *, refs=None):
             return None
 
     def timer(base):
+        if base is None:
+            return dict(active=None, last_success=None)
         return dict(active=observe(active, base + '.timer'),
                     last_success=observe(last_success, base + '.service'))
 
+    paths = observe(load_paths, read, CONFIG) or {}
+    wildcard_cert = paths.get('wildcard_certificate')
+    renewal_timer = paths.get('renewal_timer')
+    renewal_base = None if renewal_timer is None else renewal_timer.removesuffix('.timer')
     import wildcard
     managed_cert, managed_timer = observe(wildcard.active_wildcard) or (None, None)
+    if managed_timer is not None:
+        wildcard_cert, renewal_base = managed_cert, managed_timer
 
     return dict(version=observe(version),
                 nginx_running=observe(active, 'nginx.service'),
@@ -155,7 +162,7 @@ def summary(names, check=False, *, refs=None):
                 certificates=None if names is None else [
                     dict(hostname=name, expires_at=observe(end_date, CONFIG / 'certs' / (refs or {}).get(name, name) / 'fullchain.pem', name))
                     for name in names],
-                wildcard_expires_at=observe(end_date, managed_cert or WILDCARD),
-                renewal=timer(managed_timer or 'ce-dev-tls'), expiry=timer('gateway-expire'),
+                wildcard_expires_at=None if wildcard_cert is None else observe(end_date, wildcard_cert),
+                renewal=timer(renewal_base), expiry=timer('gateway-expire'),
                 firewall_loaded=observe(firewall_loaded),
                 kernel_restart_pending=observe(kernel_pending))

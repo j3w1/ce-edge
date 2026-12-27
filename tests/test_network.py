@@ -125,7 +125,7 @@ class Network(unittest.TestCase):
         from unittest.mock import patch
         import certificates
         with tempfile.TemporaryDirectory() as work, patch.object(certificates, 'STATE', Path(work)), \
-                patch.object(certificates, 'TLS_LOCK', Path(work) / 'lock'), \
+                patch.object(certificates, 'tls_lock', return_value=Path(work) / 'lock'), \
                 patch.object(certificates, 'settings'), patch.object(certificates, 'validate_request', return_value=b'csr'), \
                 patch.object(certificates, 'order') as order:
             def issue(store, *_):
@@ -284,7 +284,7 @@ class Network(unittest.TestCase):
             root = Path(work)
             lock = root / 'tls.lock'
             try:
-                with patch.object(certificates, 'TLS_LOCK', lock), patch.object(certificates, 'STATE', root), \
+                with patch.object(certificates, 'tls_lock', return_value=lock), patch.object(certificates, 'STATE', root), \
                         patch.object(certificates, 'settings', return_value={'email':'user@example.com','resolvers':['192.0.2.1:53']}), \
                         patch.object(certificates, 'validate_request', return_value=b'csr'), \
                         patch.object(certificates, 'credentials', return_value={}), \
@@ -312,6 +312,166 @@ class Network(unittest.TestCase):
             reply.getheader.return_value = 'restored'
             rpc.Effects(context=ctx).observe(query)
             self.assertIn(b'GET /.well-known/gateway-configuration ', ctx.wrap_socket.return_value.sendall.call_args.args[0])
+
+    def test_path_settings_validation(self):
+        import json
+        from pathlib import Path
+        import tempfile
+        import gateway
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            paths = root / 'paths.json'
+
+            with self.assertRaisesRegex(Refused, r'/etc/ce-edge/paths\.json.*tls_lock'):
+                gateway.load_paths(config=root)
+
+            paths.write_text(json.dumps({'tls_lock': '/run/example-tls.lock'}))
+            paths.chmod(0o644)
+            self.assertEqual(gateway.load_paths(config=root),
+                             dict(tls_lock=Path('/run/example-tls.lock'),
+                                  wildcard_certificate=None, renewal_timer=None))
+
+            full = {'tls_lock': '/run/ce-edge/tls.lock',
+                    'wildcard_certificate': '/etc/ce-edge/certs/wildcard.example.com/fullchain.pem',
+                    'renewal_timer': 'tls-renew@site.timer'}
+            paths.write_text(json.dumps(full))
+            self.assertEqual(gateway.load_paths(config=root),
+                             dict(tls_lock=Path('/run/ce-edge/tls.lock'),
+                                  wildcard_certificate=Path('/etc/ce-edge/certs/wildcard.example.com/fullchain.pem'),
+                                  renewal_timer='tls-renew@site.timer'))
+
+            paths.write_text(json.dumps({'tls_lock': '/run/example.lock',
+                                         'wildcard_certificate': '/etc/ssl/wildcard.crt',
+                                         'renewal_timer': None}))
+            self.assertEqual(gateway.load_paths(config=root),
+                             dict(tls_lock=Path('/run/example.lock'),
+                                  wildcard_certificate=Path('/etc/ssl/wildcard.crt'),
+                                  renewal_timer=None))
+
+            bad_raw = [b'{', b'[]', b'{"tls_lock":"/run/a.lock","tls_lock":"/run/b.lock"}']
+            for raw in bad_raw:
+                paths.write_bytes(raw)
+                with self.subTest(raw=raw), self.assertRaisesRegex(Refused, r'/etc/ce-edge/paths\.json.*tls_lock'):
+                    gateway.load_paths(config=root)
+
+            bad_docs = [
+                ({}, 'tls_lock'),
+                ({'tls_lock': None}, 'tls_lock'),
+                ({'tls_lock': '/run/a.lock', 'extra': 'x'}, 'unknown key'),
+                ({'tls_lock': ''}, 'tls_lock'),
+                ({'tls_lock': 123}, 'tls_lock'),
+                ({'tls_lock': 'relative.lock'}, 'tls_lock'),
+                ({'tls_lock': '/tmp/a.lock'}, 'tls_lock'),
+                ({'tls_lock': '/var/run/a.lock'}, 'tls_lock'),
+                ({'tls_lock': '/run/a'}, 'tls_lock'),
+                ({'tls_lock': '/run/.lock'}, 'tls_lock'),
+                ({'tls_lock': '/run/../tmp/a.lock'}, 'tls_lock'),
+                ({'tls_lock': '/run/./a.lock'}, 'tls_lock'),
+                ({'tls_lock': '/run//a.lock'}, 'tls_lock'),
+                ({'tls_lock': '/run/a.lock/'}, 'tls_lock'),
+                ({'tls_lock': '/run/a.lock\n'}, 'tls_lock'),
+                ({'tls_lock': '/run/a..b.lock'}, 'tls_lock'),
+                ({'tls_lock': '/run/' + 'a' * 250 + '.lock'}, 'tls_lock'),
+                ({'tls_lock': '/run/a.lock', 'wildcard_certificate': ''}, 'wildcard_certificate'),
+                ({'tls_lock': '/run/a.lock', 'wildcard_certificate': 'certs/fullchain.pem'}, 'wildcard_certificate'),
+                ({'tls_lock': '/run/a.lock', 'wildcard_certificate': '/fullchain.pem'}, 'wildcard_certificate'),
+                ({'tls_lock': '/run/a.lock', 'wildcard_certificate': '/etc/../shadow.pem'}, 'wildcard_certificate'),
+                ({'tls_lock': '/run/a.lock', 'wildcard_certificate': '/etc/ce-edge/certs/file.txt'}, 'wildcard_certificate'),
+                ({'tls_lock': '/run/a.lock', 'wildcard_certificate': '/etc/ce-edge/certs/.hidden.pem'}, 'wildcard_certificate'),
+                ({'tls_lock': '/run/a.lock', 'wildcard_certificate': '/etc/ce-edge/certs/-bad.pem'}, 'wildcard_certificate'),
+                ({'tls_lock': '/run/a.lock', 'wildcard_certificate': '/etc/ce-edge/certs/a.pem\n'}, 'wildcard_certificate'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': ''}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 123}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 'example-tls'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 'example-tls.service'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': '.timer'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': '-p.timer'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 'a..b.timer'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 'a@.timer'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 'a@b@c.timer'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 'a/b.timer'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 'a b.timer'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 'a.timer\n'}, 'renewal_timer'),
+                ({'tls_lock': '/run/a.lock', 'renewal_timer': 'a' * 123 + '.timer'}, 'renewal_timer'),
+            ]
+            for doc, expected in bad_docs:
+                paths.write_text(json.dumps(doc))
+                with self.subTest(doc=doc), self.assertRaisesRegex(Refused, rf'/etc/ce-edge/paths\.json.*{expected}'):
+                    gateway.load_paths(config=root)
+
+            paths.write_text(json.dumps({'tls_lock': '/run/a.lock'}))
+            paths.chmod(0o664)
+            with self.assertRaisesRegex(Refused, r'/etc/ce-edge/paths\.json.*tls_lock'):
+                gateway.load_paths(config=root)
+
+            target = root / 'real.json'
+            target.write_text(json.dumps({'tls_lock': '/run/a.lock'}))
+            paths.unlink()
+            paths.symlink_to(target)
+            with self.assertRaisesRegex(Refused, r'/etc/ce-edge/paths\.json.*tls_lock'):
+                gateway.load_paths(config=root)
+
+    def test_cert_sign_requires_tls_lock_and_uses_configured_path(self):
+        import contextlib
+        import json
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        import certificates
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            with patch.object(certificates, 'CONFIG', root), patch.object(certificates, 'STATE', root), \
+                    patch.object(certificates, 'validate_request', return_value=b'csr'), \
+                    patch.object(certificates, 'locked') as lock_call, \
+                    patch.object(certificates, 'order') as order_call:
+                for check in (True, False):
+                    with self.subTest(missing_check=check), \
+                            self.assertRaisesRegex(Refused, r'/etc/ce-edge/paths\.json.*tls_lock'):
+                        certificates.sign('a.example.com', 'csr', check)
+                (root / 'paths.json').write_text(json.dumps({'tls_lock': '/tmp/bad.lock'}))
+                (root / 'paths.json').chmod(0o644)
+                with self.assertRaisesRegex(Refused, r'/etc/ce-edge/paths\.json.*tls_lock'):
+                    certificates.sign('a.example.com', 'csr', False)
+                lock_call.assert_not_called()
+                order_call.assert_not_called()
+
+                (root / 'paths.json').write_text(json.dumps({'tls_lock': '/run/custom-tls.lock'}))
+                self.assertEqual(certificates.sign('a.example.com', 'csr', True),
+                                 {'checked': 'a.example.com', 'ordered': False})
+                lock_call.assert_not_called()
+
+                seen_locks = []
+
+                @contextlib.contextmanager
+                def fake_lock(path):
+                    seen_locks.append(path)
+                    yield 3
+
+                def issue(store, *_):
+                    folder = store / 'certificates'
+                    folder.mkdir(exist_ok=True)
+                    (folder / (store.name + '.crt')).write_bytes(b'chain')
+
+                lock_call.side_effect = fake_lock
+                order_call.side_effect = issue
+                with patch.object(certificates, 'settings', return_value={'email': 'user@example.com', 'resolvers': ['192.0.2.1:53']}), \
+                        patch.object(certificates, 'check_issued'):
+                    self.assertEqual(certificates.sign('a.example.com', 'csr', False)['chain'], 'chain')
+                self.assertEqual(seen_locks, [Path('/run/custom-tls.lock')])
+
+    def test_no_fixed_legacy_paths_in_code_or_readme(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        legacy = 'ce-' + 'dev'
+        checked = [
+            'README.md', 'CONTRACT.md', 'gateway.py', 'certificates.py', 'health.py',
+            'rpc.py', 'expire.py', 'door.py', 'ce-edge', 'ce-edge-rpc', 'forced',
+            *(str(p.relative_to(root)) for p in sorted((root / 'scripts').glob('*.py'))),
+        ]
+        for name in checked:
+            self.assertNotIn(legacy, (root / name).read_text(), name)
 
 
 class SignatureChecks(unittest.TestCase):

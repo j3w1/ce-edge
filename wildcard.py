@@ -16,7 +16,7 @@ if __name__ == '__main__':
 
 import certificates
 from gateway import (CONFIG, LOCK, STATE, Refused, atomic, encode, hostname,
-                     locked, read, read_json, require, validate_grants)
+                     load_paths, locked, read, read_json, require, validate_grants)
 import rpc
 
 STAGING_SERVER = 'https://acme-staging-v02.api.letsencrypt.org/directory'
@@ -46,13 +46,7 @@ def ensure_dir(path):
 
 
 def tls_lock_path(config=CONFIG):
-    require((raw := read(config / 'paths.json', 4096)) is not None, 'paths config missing')
-    cfg = read_json(raw)
-    require(isinstance(cfg, dict) and set(cfg) <= {'tls_lock', 'wildcard_certificate', 'renewal_timer'}, 'invalid paths config')
-    lock = cfg.get('tls_lock')
-    require(isinstance(lock, str) and lock.startswith('/') and '\x00' not in lock
-            and '..' not in Path(lock).parts and len(Path(lock).parts) > 1, 'invalid tls_lock')
-    return Path(lock)
+    return load_paths(read, config)['tls_lock']
 
 
 def _grants(cfg_dir):
