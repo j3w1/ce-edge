@@ -37,6 +37,35 @@ class Network(unittest.TestCase):
             with locked(path), self.assertRaises(BlockingIOError), locked(path):
                 self.fail('second writer admitted')
 
+    def test_expiry_skips_only_a_busy_route_lock(self):
+        import runpy
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import gateway
+
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(gateway, 'LOCK', Path(work) / 'lock'), \
+                patch.object(sys, 'path', sys.path.copy()), \
+                patch.object(rpc, 'gateway') as open_edge:
+            with gateway.locked(gateway.LOCK):
+                runpy.run_module('expire', run_name='__main__')
+                open_edge.assert_not_called()
+
+            edge = open_edge.return_value
+            edge.pending.exists.return_value = True
+            runpy.run_module('expire', run_name='__main__')
+            edge.rollback.assert_called_once_with()
+            edge.expire.assert_called_once_with()
+
+            edge.expire.side_effect = BlockingIOError('expiry failed')
+            with self.assertRaisesRegex(BlockingIOError, 'expiry failed'):
+                runpy.run_module('expire', run_name='__main__')
+            with patch.object(gateway.fcntl, 'flock', side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    runpy.run_module('expire', run_name='__main__')
+
     def test_tls_settings_and_resolvers(self):
         from unittest.mock import patch
         from gateway import encode

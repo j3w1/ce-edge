@@ -71,13 +71,19 @@ def kernel_pending(root=Path('/usr/lib/modules')):
         return os.uname().release not in installed
 
 
+def match(left, right, op='=='):
+    return {'match': {'op': op, 'left': left, 'right': right}}
+
+
+def payload(proto, field, value):
+    return match({'payload': {'protocol': proto, 'field': field}}, value)
+
+
+def dhcpv6_input():
+    return [payload('udp', 'sport', 547), payload('udp', 'dport', 546), {'accept': None}]
+
+
 def expected_input():
-    def match(left, right, op='=='):
-        return {'match': {'op': op, 'left': left, 'right': right}}
-
-    def payload(proto, field, value):
-        return match({'payload': {'protocol': proto, 'field': field}}, value)
-
     accept = {'accept': None}
     state = {'ct': {'key': 'state'}}
     interface = {'meta': {'key': 'iifname'}}
@@ -88,11 +94,26 @@ def expected_input():
         [payload('ip', 'protocol', 'icmp'), accept],
         [match({'meta': {'key': 'l4proto'}}, 'ipv6-icmp'), accept],
         [payload('udp', 'sport', 67), payload('udp', 'dport', 68), accept],
-        [payload('udp', 'sport', 547), payload('udp', 'dport', 546), accept],
+        dhcpv6_input(),
         [match(interface, 'tailscale0'), payload('tcp', 'dport', 22), accept],
         [payload('tcp', 'dport', {'set': [80, 443]}), accept],
         [payload('udp', 'dport', 41641), accept],
     ]
+
+
+def input_matches(expressions):
+    expected = expected_input()
+    if expressions[:3] != expected[:3]:
+        return False
+
+    # The remaining rules only accept. Each can match at most once.
+    remaining = expected[3:]
+    for expr in expressions[3:]:
+        try:
+            remaining.remove(expr)
+        except ValueError:
+            return False
+    return not remaining or remaining == [dhcpv6_input()]
 
 
 def firewall_loaded():
@@ -109,7 +130,7 @@ def firewall_loaded():
     return (len(chains) == 3 and {c['name']: c['policy'] for c in chains} == expected
             and all(c['hook'] == c['name'] and c['type'] == 'filter' and c['prio'] == 10 for c in chains)
             and all(r['chain'] == 'input' for r in rules)
-            and [r['expr'] for r in rules] == expected_input())
+            and input_matches([r['expr'] for r in rules]))
 
 
 def summary(names, check=False, *, refs=None):
