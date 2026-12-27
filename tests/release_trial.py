@@ -1,7 +1,9 @@
 """Destructive release test. Only run in the disposable image built by release-trial.sh."""
+import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -65,14 +67,16 @@ def seed():
         server = HTTPServer(('127.0.0.1', port), Backend)
         threading.Thread(target=server.serve_forever, daemon=True).start()
     CONFIG.mkdir()
-    grants = {}
+    grants = {'*.history.example.test': dict(owner='team', kind='preview', host='127.0.0.1',
+                                           ports=[20000, 20000], reserved=[], certificate=NAME)}
     for port, name in enumerate((NAME, KEEP), start=20000):
         grants[name] = dict(owner='team', kind='preview', targets=[f'127.0.0.1:{port}'], health_path='/')
         cert = CONFIG / 'certs' / name
         cert.mkdir(parents=True)
+        san = 'DNS:' + name + (',DNS:*.history.example.test' if name == NAME else '')
         run('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
             '-nodes', '-keyout', cert / 'privkey.pem', '-out', cert / 'fullchain.pem',
-            '-days', '2', '-subj', '/CN=' + name, '-addext', 'subjectAltName=DNS:' + name)
+            '-days', '2', '-subj', '/CN=' + name, '-addext', 'subjectAltName=' + san)
         shutil.copy(cert / 'fullchain.pem', f'/usr/local/share/ca-certificates/{name}.crt')
     run('update-ca-certificates')
     (CONFIG / 'grants.json').write_text(json.dumps(grants))
@@ -159,15 +163,27 @@ def rpc(op, **params):
     return reply['result']
 
 
-def exercise_failures(before):
+def exercise_failures(before, *, disabled=False):
+    if disabled:
+        assert not Path('/root/enabled').exists() and not Path('/run/active').exists()
     harness = [*PY, ROOT / 'release_interrupt.py', new]
     stage(new)
     run(*harness, 'trace', '0', NAME, TARGET)
     steps = (ROOT / 'steps').read_text().splitlines()
     assert {'route.preview.set', 'edge.health', 'route.preview.close'} <= set(steps)
+    show = 'systemctl show -p LoadState,UnitFileState,ActiveState ' + TIMER
+    reload = ['nginx -t', 'systemctl reload nginx', 'systemctl is-active --quiet nginx']
+    activation = ['systemctl daemon-reload', 'systemctl enable ' + TIMER, 'systemctl start ' + TIMER]
+    commands = [s for s in steps if s.startswith(('systemctl ', 'nginx '))]
+    assert commands == ['nginx -t', show, *activation, *reload, *reload, *reload, show], commands
+    first_reload = steps.index('systemctl reload nginx')
+    assert steps.index('systemctl start ' + TIMER) < first_reload < steps.index('replace trial.json')
+    print('Initially disabled and inactive:', disabled, 'Traced commands:', commands)
     undo(new, 'hand install', before)
     for mode in ('error', 'stop'):
         for index, label in enumerate(steps, start=1):
+            if disabled and label not in commands:
+                continue
             stage(new)
             result = subprocess.run([*harness, mode, str(index), NAME, TARGET], capture_output=True, text=True)
             print(result.stdout.strip())
@@ -254,11 +270,145 @@ def numbered_failures(before, backup):
     print('Undo kept recovery evidence until HTTPS rejected the test name')
 
 
+def full_registry():
+    # A live preview and 255 removed previews with unexpired undo entries.
+    for i in range(255):
+        name = f'p{i}.history.example.test'
+        rpc('route.preview.set', hostname=name, target=TARGET, ttl_hours=168)
+        rpc('route.preview.close', hostname=name)
+    registry = ROUTES.read_bytes()
+    projection = (CONF / '70-gateway.conf').read_bytes()
+    doc = json.loads(registry)
+    assert set(doc['routes']) == {KEEP} and doc['routes'][KEEP]['expires_at'] == deadline
+    assert len(doc['previous']) == 256 and NAME not in doc['previous']
+
+    def unchanged():
+        request = dict(api_version='ce-edge/v1', op='route.preview.set',
+                       params=dict(hostname=NAME, target=TARGET, ttl_hours=1))
+        result = run(RPC, '--caller', 'team', input=json.dumps(request), text=True, capture_output=True)
+        reply = json.loads(result.stdout)
+        assert reply['ok'] is False and reply['error'] == 'route list full', reply
+        assert ROUTES.read_bytes() == registry and (CONF / '70-gateway.conf').read_bytes() == projection
+        assert rpc('edge.health', hostname=KEEP)['tested'] is True
+
+    unchanged()
+    install(new)
+    unchanged()
+    (ROOT / 'answers').write_text('')
+    script(new, 'try', NAME, TARGET)
+    assert NAME in (ROOT / 'answers').read_text().splitlines()
+    unchanged()
+    assert rpc('route.undo', hostname=name)['after'] == doc['previous'][name]['route']
+    print('Full registry update and repeat trial preserved routes, undo, deadlines and the 256-name limit')
+
+
+def refused(step, command, *args):
+    proc = subprocess.run([*PY, new / 'scripts' / (step + '.py'), *args], capture_output=True, text=True)
+    assert proc.returncode and KEEP in proc.stderr and command in proc.stderr, proc
+    guard()
+
+
+def last_gateway():
+    # A temporary write belongs to the installer, even across a reboot.
+    stage(new)
+    interrupt('switch-on', 'gateway write trial-rollback.json', 'stop')
+    LOCK.unlink()
+    Path('/run/active').unlink()
+    undo(new, 'uninstalled', empty)
+
+    install(new)
+    Path('/run/active').unlink()
+    request = dict(api_version='ce-edge/v1', op='route.preview.set',
+                   params=dict(hostname=KEEP, target='127.0.0.1:20001', ttl_hours=3))
+    stopped = subprocess.run([*PY, ROOT / 'release_interrupt.py', new, 'stop',
+                              'gateway write rollback.json', 'rpc', '--caller', 'team'],
+                             input=json.dumps(request), text=True)
+    assert stopped.returncode == 77
+    rollback = STATE / 'rollback.json'
+    saved = state(), rollback.read_bytes(), VERIFIED.read_bytes()
+    refused('undo', 'python3 -I expire.py')
+    assert (state(), rollback.read_bytes(), VERIFIED.read_bytes()) == saved
+    run(*PY, 'expire.py', cwd=new)
+    assert not rollback.exists()
+    undo(new, 'uninstalled', empty)
+    print('Undo recovered an interrupted test write and kept live recovery available without a timer')
+
+    install(new)
+    rpc(request['op'], **request['params'])
+    saved = state(), VERIFIED.read_bytes()
+    refused('undo', 'ce-edge list --json')
+    assert (state(), VERIFIED.read_bytes()) == saved and not PENDING.exists()
+    refused('try', 'ce-edge list --json', NAME, '127.0.0.1:20999')
+    assert (state(), VERIFIED.read_bytes()) == saved and PENDING.exists()
+    assert rpc('edge.health', hostname=KEEP)['tested'] is True
+    rpc('route.preview.close', hostname=KEEP)
+    remaining = empty | {str(ROUTES): (ROUTES.stat().st_mode, ROUTES.read_bytes())}
+    # More bytes than the pipe can hold prove the installed RPC has begun
+    # reading. Keep stdin open until both undo calls have finished.
+    with subprocess.Popen([RPC, '--caller', 'team'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          pipesize=4096) as delayed:
+        size = fcntl.fcntl(delayed.stdin, fcntl.F_GETPIPE_SZ)
+        assert size < 32768 - 1024
+        delayed.stdin.write(b' ' * (size + 1))
+        delayed.stdin.flush()
+        undo(new, 'uninstalled', remaining)
+        restore = dict(api_version='ce-edge/v1', op='route.undo', params=dict(hostname=KEEP))
+        output, _ = delayed.communicate(json.dumps(restore).encode(), timeout=10)
+        reply = json.loads(output)
+        assert delayed.returncode == 0 and reply['ok'] is False, reply
+        assert reply['error'] == 'interrupted', reply
+        assert state() == remaining and not rollback.exists()
+    try:
+        with socket.create_connection(('127.0.0.1', 443), timeout=5) as sock, \
+                ssl.create_default_context().wrap_socket(sock, server_hostname=KEEP):
+            raise AssertionError('delayed RPC restored the removed route')
+    except ssl.SSLError as error:
+        assert error.reason == 'TLSV1_UNRECOGNIZED_NAME', error
+    print('A request held across uninstall could not reopen the route or change undo history')
+    print('Explicit undo and failed repeat trial kept the last gateway until its live route was closed')
+
+
+def group_access():
+    import grp
+    wrapper = LIB / 'forced'
+    group = grp.getgrnam('nogroup').gr_gid
+    os.chown(wrapper, 0, group)
+    wrapper.chmod(0o750)
+
+    def probe():
+        assert wrapper.stat().st_gid == group
+        result = subprocess.run([wrapper, 'team'], cwd='/', user='nobody', group='nogroup', extra_groups=[],
+                                env={'SSH_ORIGINAL_COMMAND': 'id'}, capture_output=True)
+        assert result.returncode == 1 and json.loads(result.stdout)['error'] == 'forced command only'
+
+    probe()
+    saved = state()
+    stage(new)
+    script(new, 'switch-on', NAME, '127.0.0.1:20999', fail=True)
+    assert state() == saved and not PENDING.exists()
+    probe()
+    install(new)
+    undo(new, 'hand install', saved)
+    probe()
+    print('Group-only wrapper access survived failed activation and explicit undo')
+
+
 empty = state()
-install(new)
+assert not LIB.exists()
+mask = os.umask(0o077)
+try:
+    install(new)
+finally:
+    os.umask(mask)
+assert LIB.stat().st_mode & 0o7777 == 0o755
+wrapper = subprocess.run([LIB / 'forced', 'team'], user='nobody', group='nogroup', extra_groups=[],
+                         cwd='/', env={'SSH_ORIGINAL_COMMAND': 'id'}, capture_output=True)
+assert wrapper.returncode == 1 and json.loads(wrapper.stdout)['error'] == 'forced command only'
+print('Unprivileged caller executed the restricted wrapper after installation under umask 077')
 script(new, 'try', NAME, TARGET)
 undo(new, 'uninstalled', empty)
 print('Fresh installation, public test and undo passed')
+last_gateway()
 
 # Start from an unnumbered install, including an existing active preview.
 for name in ('gateway.py', 'rpc.py', 'certificates.py', 'health.py', 'expire.py', 'forced'):
@@ -266,15 +416,19 @@ for name in ('gateway.py', 'rpc.py', 'certificates.py', 'health.py', 'expire.py'
 shutil.copy(old / 'ce-edge-rpc', RPC)
 for unit in (TIMER, SERVICE):
     shutil.copy(old / unit, UNITS / unit)
-Path('/root/enabled').touch()
-Path('/run/active').touch()
+LIB.chmod(0o751)
 ROUTES.write_text('{"schema":"ce-edge-routes/v1","routes":{},"previous":{}}\n')
+group_access()
 rpc('route.preview.set', hostname=KEEP, target='127.0.0.1:20001', ttl_hours=3)
 deadline = rpc('route.list')['routes'][0]['expires_at']
 original_routes = ROUTES.read_bytes()
+exercise_failures(state(), disabled=True)
+Path('/root/enabled').touch()
+Path('/run/active').touch()
 hand = state()
 assert not any((VERIFIED.exists(), PENDING.exists(), (LIB / 'VERSION').exists(), (LIB / 'COMMIT').exists()))
 exercise_failures(hand)
+assert LIB.stat().st_mode & 0o7777 == 0o751
 print('Hand update and recovery at every switch step passed')
 
 install(old)
@@ -308,4 +462,6 @@ undo(new, previous, before)
 assert not VERIFIED.exists()
 print('Repeated undo preserved the site added after installation')
 print('Verified update from', previous, 'preserved preview deadline and undo passed')
+full_registry()
+assert LIB.stat().st_mode & 0o7777 == 0o751
 print('Foreign site checksums after', checksums(CONF.glob('10-*.conf')))

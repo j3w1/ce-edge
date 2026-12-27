@@ -101,22 +101,30 @@ def gateway():
     return Gateway(STATE, Path('/etc/nginx/conf.d'), read_json(read(CONFIG / 'grants.json')), Effects())
 
 
+def receive(stream):
+    signal.alarm(10)
+    try:
+        raw = stream.read(LIMIT + 1)
+    finally:
+        signal.alarm(0)
+    require(len(raw) <= LIMIT)
+    return read_json(raw.decode('utf-8'))
+
+
 def exchange(args, stream):
     try:
         caller = forced(args)
-        signal.alarm(10)
-        try:
-            raw = stream.read(LIMIT + 1)
-        finally:
-            signal.alarm(0)
-        require(len(raw) <= LIMIT)
-        request = read_json(raw.decode('utf-8'))
-        op = request.get('op') if isinstance(request, dict) else None
-        if op == 'cert.sign' or (op == 'edge.health' and request.get('params') == {}):
-            result = gateway().request(caller, request, summary_lock=LOCK)
-        else:
-            with locked(LOCK):
-                result = gateway().request(caller, request)
+        # Keep the inode alive while waiting for stdin, without holding the
+        # route lock. Undo or an update can retire this writer in the meantime.
+        with open(__file__, 'rb') as writer:
+            request = receive(stream)
+            op = request.get('op') if isinstance(request, dict) else None
+            if op == 'cert.sign' or (op == 'edge.health' and request.get('params') == {}):
+                result = gateway().request(caller, request, summary_lock=LOCK)
+            else:
+                with locked(LOCK):
+                    require(os.path.exists(__file__) and os.path.samefile(writer.fileno(), __file__), 'interrupted')
+                    result = gateway().request(caller, request)
         return dict(api_version=API, ok=True, result=result)
     except Refused as error:
         reason = str(error)

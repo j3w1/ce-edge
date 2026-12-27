@@ -60,7 +60,11 @@ def snapshot():
             for name, path in FILES.items()}
 
 
-def write_files(files):
+def groups():
+    return {name: path.stat().st_gid for name, path in FILES.items() if path.exists()}
+
+
+def write_files(files, gids=None):
     for name, path in FILES.items():
         if files[name] is None:
             if path.exists():
@@ -71,6 +75,8 @@ def write_files(files):
             try:
                 out.write(text.encode())
                 out.flush()
+                if gids is not None:
+                    os.fchown(out.fileno(), -1, gids[name])
                 os.fchmod(out.fileno(), mode)
                 os.fsync(out.fileno())
                 os.replace(out.name, path)
@@ -116,7 +122,7 @@ def baseline():
     else:
         import rpc
         rpc.gateway().load()
-    return dict(files=snapshot(), timer=timer(), sites=foreign(), fresh=registry is None,
+    return dict(files=snapshot(), groups=groups(), timer=timer(), sites=foreign(), fresh=registry is None,
                 routes=hashlib.sha256(registry or EMPTY).hexdigest(),
                 config=None if config is None else config.decode())
 
@@ -128,30 +134,59 @@ def version():
                f'import sys; sys.path.insert(0, "{LIB}"); import health; print(health.version())').decode().strip()
 
 
+def reload_restored(record):
+    reload_nginx()
+    if 'trial_name' in record:
+        from rpc import Effects
+        Effects().confirm(record['trial_name'], False, None)
+
+
 def restore(record, receipt):
     if 'before' in record:
         before = record['before']
+        registry = read(ROUTES) or EMPTY
+        routes = read_json(registry)['routes']
+        names = ', '.join(sorted(routes)) or 'none'
+        # A normal writer needs its own snapshot and the installed gateway.
+        # The installer's private trial-rollback.json belongs to this undo.
+        rollback = read(STATE / 'rollback.json', 4 << 20)
+        if rollback is not None:
+            name = read_json(rollback)['name']
+            raise SystemExit(f'Interrupted route change for {name}. Current routes: {names}. '
+                             'Run python3 -I expire.py as root from the verified package, then retry scripts/undo.py.')
         sites = foreign()
-        if receipt == PENDING and hashlib.sha256(read(ROUTES) or EMPTY).hexdigest() == before['routes']:
+        trial = receipt == PENDING and 'trial_name' in record
+        if trial and hashlib.sha256(registry).hexdigest() == before['routes']:
             # The temporary test projection can survive a power loss.
             config = before['config']
             original = None if config is None else config.encode()
             if read(CONF) != original:
                 atomic(CONF, original)
+        if routes and any(before['files'][path] is None for path in ('forced', 'ce-edge-rpc', 'rpc.py', 'gateway.py')):
+            # Finish an interrupted trial without uninstalling the only way
+            # to manage live routes. Keep the receipt for a later retry.
+            if trial:
+                reload_restored(record)
+            raise SystemExit(f'Cannot remove the last gateway. Live routes: {names}. '
+                             'Run ce-edge list --json on the client. Have the owners remove the routes '
+                             'before retrying scripts/undo.py.')
+        # Retire outstanding RPCs under the lock before dismantling the
+        # last installation, even if undo itself stops halfway through.
+        if before['files']['rpc.py'] is None and FILES['rpc.py'].exists():
+            atomic(FILES['rpc.py'], None)
         if before['fresh'] and read(ROUTES) == EMPTY:
             atomic(ROUTES, None)
         run('systemctl', 'daemon-reload')
         if FILES[TIMER].exists():
             set_timer(False, False)
-        write_files(before['files'])
+        write_files(before['files'], before.get('groups'))
         run('systemctl', 'daemon-reload')
         if FILES[TIMER].exists():
             set_timer(*before['timer'])
-        reload_nginx()
-        if 'trial_name' in record:
-            from rpc import Effects
-            Effects().confirm(record['trial_name'], False, None)
+        reload_restored(record)
         require(snapshot() == before['files'] and timer() == before['timer'], 'restore incomplete')
+        if 'groups' in before:
+            require(groups() == before['groups'], 'file groups changed')
         require(foreign() == sites, 'site files changed')
         old = before['files']['VERSION']
         if old:
@@ -171,7 +206,13 @@ def activate(record, name, target):
     record['before'] = baseline()
     record['prior'] = receipt_data(VERIFIED)
     atomic(PENDING, encode(record))
-    LIB.mkdir(mode=0o755, exist_ok=True)
+    # Create the wrapper's directory traversable in one step. Never chmod an
+    # existing installation or leave a root-only directory after a stop.
+    mask = os.umask(0o022)
+    try:
+        LIB.mkdir(mode=0o755, exist_ok=True)
+    finally:
+        os.umask(mask)
     sync(LIB.parent)
     write_files(record['new'])
     if record['before']['fresh']:

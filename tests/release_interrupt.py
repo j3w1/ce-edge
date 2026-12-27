@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 _, directory, mode, index, *args = sys.argv
-step = args.pop(0) if args and args[0] in ('install', 'try', 'switch-on') else 'switch-on'
+step = args.pop(0) if args and args[0] in ('install', 'try', 'switch-on', 'rpc') else 'switch-on'
 sys.path.insert(0, str(Path(directory) / 'scripts'))
 import release
 import gateway
@@ -67,17 +67,21 @@ def sync_receipt(fd):
 
 
 os.fsync = sync_receipt
-# Include the gateway's nginx test, reload and active check even after re-import.
+# The installer passes tuples and the gateway passes lists, even after re-import.
 import subprocess
 command = subprocess.run
 
 
 def traced(args, **kwargs):
     result = command(args, **kwargs)
-    if isinstance(args, list) and args[0] in ('systemctl', 'nginx'):
+    if isinstance(args, (list, tuple)) and args[0] in ('systemctl', 'nginx'):
         after(' '.join(args))
     return result
 
 
 subprocess.run = traced
-release.main(step)
+if step == 'rpc':
+    import rpc
+    rpc.main()
+else:
+    release.main(step)

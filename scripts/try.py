@@ -5,7 +5,7 @@ import sys
 
 
 def exercise(name, target, registry, rollback, remember):
-    from gateway import API, atomic, lookup, read, require
+    from gateway import API, atomic, encode, lookup, require
     import rpc
 
     edge = rpc.gateway()
@@ -15,9 +15,10 @@ def exercise(name, target, registry, rollback, remember):
     require(grant and grant['kind'] == 'preview', 'test preview grant required')
     remember(name)
 
-    # Use the live listener and real gateway writer, but a private copy of the
-    # registry. Closing a preview must not consume history or change deadlines.
-    atomic(registry, read(edge.registry))
+    # The writer counts names in undo history as already reserved. Reserve just
+    # this unused name in the private copy, even when every live slot is taken.
+    original['previous'][name] = dict(owner=grant['owner'], route=None)
+    atomic(registry, encode(original))
     edge.registry = registry
     edge.pending = rollback
 

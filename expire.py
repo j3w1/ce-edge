@@ -1,7 +1,9 @@
-"""Local timer only. No caller can sweep other callers' routes over SSH."""
+"""Local recovery and expiry. No caller can sweep other callers' routes over SSH."""
 import sys
+from pathlib import Path
 
-sys.path.insert(0, '/usr/local/lib/ce-edge')
+# Also usable from a verified package when the installed timer is unavailable.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gateway import LOCK, locked
 from rpc import gateway
 
