@@ -9,10 +9,13 @@ import stat
 import subprocess
 import tempfile
 
-from gateway import CONFIG, STATE, Refused, atomic, encode, hostname, locked, read, read_json, require
+from gateway import CONFIG, STATE, Refused, atomic, encode, hostname, load_paths, locked, read, read_json, require
 
-TLS_LOCK = Path('/run/ce-dev-tls.lock')
 ENV = {'PATH': '/usr/local/bin:/usr/bin', 'HOME': '/root', 'LANG': 'C'}
+
+
+def tls_lock():
+    return load_paths(read, CONFIG)['tls_lock']
 
 
 def openssl(*args, data=b''):
@@ -120,9 +123,10 @@ def order(store, csr, cfg, lock_fd):
 
 def sign(name, pem, check):
     data = validate_request(name, pem)
+    lock = tls_lock()
     if check:
         return {'checked': name, 'ordered': False}
-    with locked(TLS_LOCK) as lock_fd:
+    with locked(lock) as lock_fd:
         store = STATE / 'signer' / name
         store.mkdir(mode=0o700, parents=True, exist_ok=True)
         issued = store / 'certificates' / (name + '.crt')

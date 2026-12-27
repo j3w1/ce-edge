@@ -80,6 +80,7 @@ def seed():
         shutil.copy(cert / 'fullchain.pem', f'/usr/local/share/ca-certificates/{name}.crt')
     run('update-ca-certificates')
     (CONFIG / 'grants.json').write_text(json.dumps(grants))
+    (CONFIG / 'tls.json').write_text(json.dumps(dict(email='ops@example.test', resolvers=['192.0.2.53:53'])))
     Path('/etc/ssh').mkdir(exist_ok=True)
     Path('/etc/ssh/sshd_config').write_text('PermitRootLogin no\n')
     Path('/root/.ssh').mkdir(exist_ok=True)
@@ -102,16 +103,71 @@ def checksums(paths):
 
 
 seed()
-protected = [*CONF.glob('*.conf'), *CONFIG.rglob('*'), Path('/etc/ssh/sshd_config'),
-             Path('/root/.ssh/authorized_keys'), Path('/etc/nftables.conf')]
-baseline = checksums(protected)
-print('Foreign site checksums before', checksums(CONF.glob('10-*.conf')))
 
 
 def state():
     files = [*LIB.glob('*'), RPC, UNITS / SERVICE, UNITS / TIMER, ROUTES, CONF / '70-gateway.conf',
              Path('/root/enabled'), Path('/run/active')]
     return {str(p): (p.stat().st_mode, p.read_bytes()) for p in files if p.is_file()}
+
+
+def check_paths_preflight():
+    paths = CONFIG / 'paths.json'
+    before = state()
+
+    def raw_script(step, *args):
+        return subprocess.run([*PY, new / 'scripts' / (step + '.py'), *args], text=True, capture_output=True)
+
+    # Missing paths.json must refuse before activating anything.
+    assert raw_script('install').returncode == 0
+    proc = raw_script('check')
+    assert proc.returncode != 0 and '/etc/ce-edge/paths.json' in proc.stderr and 'tls_lock' in proc.stderr, proc
+    assert state() == before and not PENDING.exists() and not LIB.exists()
+
+    # Malformed paths.json must also refuse before activating anything.
+    for bad, token in [
+        ({}, 'tls_lock'),
+        ({'tls_lock': '/tmp/bad.lock'}, 'tls_lock'),
+        ({'tls_lock': '/run/trial-tls.lock', 'extra': 'x'}, 'unknown key'),
+        ({'tls_lock': '/run/trial-tls.lock', 'renewal_timer': 'trial-tls'}, 'renewal_timer'),
+    ]:
+        paths.write_text(json.dumps(bad))
+        assert raw_script('install').returncode == 0
+        proc = raw_script('check')
+        assert proc.returncode != 0 and '/etc/ce-edge/paths.json' in proc.stderr and token in proc.stderr, (bad, proc)
+        assert state() == before and not PENDING.exists() and not LIB.exists()
+
+    # Valid minimal paths.json reports unset optional keys clearly; removing it before switch-on refuses activation.
+    paths.write_text(json.dumps({'tls_lock': '/run/trial-tls.lock'}))
+    assert raw_script('install').returncode == 0
+    proc = raw_script('check')
+    assert proc.returncode == 0, proc
+    assert 'wildcard_certificate' in proc.stdout and 'renewal_timer' in proc.stdout, proc.stdout
+    paths.unlink()
+    proc = raw_script('switch-on', NAME, TARGET)
+    assert proc.returncode != 0 and '/etc/ce-edge/paths.json' in proc.stderr and 'tls_lock' in proc.stderr, proc
+    assert state() == before and not PENDING.exists() and not LIB.exists()
+
+    # When both optional keys are set, no unset notice is printed.
+    paths.write_text(json.dumps({
+        'tls_lock': '/run/trial-tls.lock',
+        'wildcard_certificate': f'/etc/ce-edge/certs/{NAME}/fullchain.pem',
+        'renewal_timer': 'trial-tls.timer',
+    }))
+    assert raw_script('install').returncode == 0
+    proc = raw_script('check')
+    assert proc.returncode == 0 and 'Notice:' not in proc.stdout, proc
+    assert raw_script('undo').returncode == 0 and state() == before and not PENDING.exists()
+
+    paths.write_text(json.dumps({'tls_lock': '/run/trial-tls.lock'}))
+    print('Update refused missing/malformed paths.json before activation and reported unset optional settings')
+
+
+check_paths_preflight()
+protected = [*CONF.glob('*.conf'), *CONFIG.rglob('*'), Path('/etc/ssh/sshd_config'),
+             Path('/root/.ssh/authorized_keys'), Path('/etc/nftables.conf')]
+baseline = checksums(protected)
+print('Foreign site checksums before', checksums(CONF.glob('10-*.conf')))
 
 
 def guard():
@@ -452,6 +508,8 @@ install(new)
 assert ROUTES.read_bytes() == original_routes
 assert rpc('route.list')['routes'][0]['expires_at'] == deadline
 assert rpc('edge.health', hostname=KEEP)['tested'] is True
+summary = rpc('edge.health')
+assert summary['wildcard_expires_at'] is None and summary['renewal'] == {'active': None, 'last_success': None}, summary
 site = CONF / '20-added.conf'
 content = b'server { listen 80; server_name added.example.test; return 204; }\n'
 site.write_bytes(content)
@@ -460,6 +518,11 @@ protected.append(site)
 baseline[str(site)] = hashlib.sha256(content).hexdigest()
 undo(new, previous, before)
 assert not VERIFIED.exists()
+assert (CONFIG / 'paths.json').is_file()
+assert rpc('edge.health', hostname=KEEP)['tested'] is True
+run(*PY, '-c', f'import sys; sys.path.insert(0, "{LIB}"); import certificates; '
+    'assert certificates.settings() == {"email": "ops@example.test", "resolvers": ["192.0.2.53:53"]}')
+print('Undo back to previous version kept paths.json intact and tls.json readable')
 print('Repeated undo preserved the site added after installation')
 print('Verified update from', previous, 'preserved preview deadline and undo passed')
 full_registry()

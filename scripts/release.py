@@ -10,7 +10,7 @@ import tempfile
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(PACKAGE))
-from gateway import LOCK, STATE, SCHEMA, atomic, encode, locked, read, read_json, require
+from gateway import CONFIG, LOCK, PATHS_FILE, STATE, SCHEMA, atomic, encode, load_paths, locked, read, read_json, require
 
 LIB = Path('/usr/local/lib/ce-edge')
 UNITS = Path('/etc/systemd/system')
@@ -105,6 +105,11 @@ def check(record):
         if name.endswith('.py') or name == 'ce-edge-rpc':
             compile(text, name, 'exec')
     require(not (STATE / 'rollback.json').exists(), 'route recovery required')
+    paths = load_paths(read, CONFIG)
+    unset = [key for key in ('wildcard_certificate', 'renewal_timer') if paths[key] is None]
+    if unset:
+        print(f'Notice: {PATHS_FILE} leaves {", ".join(unset)} unset; '
+              'edge.health will report null without probing them.')
     run('nginx', '-t')
 
 
