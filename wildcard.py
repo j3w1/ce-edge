@@ -7,6 +7,7 @@ import secrets
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -98,12 +99,14 @@ def active_wildcard(state=None, certs=None):
 
 
 def needs_renewal(chain_path, zone, *, renew_before=RENEW_BEFORE):
-    certificates.check_chain(chain_path, zone, seconds=0, extra_sans=('*.' + zone,), trust=False)
+    certificates.check_chain(chain_path, zone, seconds=None, extra_sans=('*.' + zone,), trust=False)
     try:
-        certificates.openssl('x509', '-in', str(chain_path), '-noout', '-checkend', str(renew_before))
-        return False
-    except Refused:
-        return True
+        proc = subprocess.run(['openssl', 'x509', '-in', str(chain_path), '-noout', '-checkend', str(renew_before)],
+                              input=b'', capture_output=True, env=certificates.ENV, timeout=10)
+    except subprocess.SubprocessError:
+        raise Refused('certificate check failed') from None
+    require(proc.returncode in (0, 1), 'certificate check failed')
+    return proc.returncode == 1
 
 
 class Nginx(rpc.Effects):
@@ -142,7 +145,8 @@ def _read_link(cert_path):
     return os.readlink(cert_path) if cert_path.is_symlink() else None
 
 
-def _transact(fx, apply_fn, rollback_fn, *, verify_fn=None, timer=None, commit_fn=None):
+def _transact(fx, apply_fn, rollback_fn, *, verify_fn=None, timer=None,
+              restore_timer=True, commit_fn=None, rollback_done_fn=None):
     reloaded = timer_done = False
     try:
         apply_fn()
@@ -157,18 +161,25 @@ def _transact(fx, apply_fn, rollback_fn, *, verify_fn=None, timer=None, commit_f
         if commit_fn:
             commit_fn()
     except BaseException:
-        if timer_done:
-            try:
-                fx.set_timer(not timer)
-            except Exception:
-                pass
-        rollback_fn()
+        saved_sigs = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)}
         try:
-            fx.test()
-            if reloaded:
-                fx.reload()
-        except Exception:
-            pass
+            if timer_done and restore_timer:
+                try:
+                    fx.set_timer(not timer)
+                except Exception:
+                    pass
+            rollback_fn()
+            try:
+                fx.test()
+                if reloaded:
+                    fx.reload()
+            except Exception as err:
+                raise Refused('rollback incomplete') from err
+            if rollback_done_fn:
+                rollback_done_fn()
+        finally:
+            for s, handler in saved_sigs.items():
+                signal.signal(s, handler)
         raise
 
 
@@ -191,6 +202,17 @@ def _order_pair(zone, store, lock_fd, *, server=None, trust=True, ca=None):
         return chain_data, key_data
 
 
+def _read_switch(path, zone, cert_id):
+    if (raw := read(path, 4096)) is None:
+        return None
+    record = read_json(raw)
+    previous = record.get('previous')
+    require(record.get('zone') == zone and record.get('certificate') == cert_id
+            and 'previous' in record and (previous is None or (isinstance(previous, str) and previous)),
+            'invalid switch record')
+    return record
+
+
 def _activate(zone, cert_id, lock_fd, *, link_cert, state_dir, certs_dir, route_lock, fx, ca, clock):
     live_dir = ensure_dir(ensure_dir(ensure_dir(ensure_dir(state_dir) / 'wildcard') / zone) / 'live')
     gens_dir, current, switched = ensure_dir(live_dir / 'generations'), live_dir / 'current', live_dir / 'switched.json'
@@ -199,35 +221,56 @@ def _activate(zone, cert_id, lock_fd, *, link_cert, state_dir, certs_dir, route_
     cert_path = certs_dir / cert_id
     if link_cert:
         _read_link(cert_path)
+        if _read_switch(switched, zone, cert_id) is None:
+            require(not _points_to(cert_path, current), 'invalid live link')
     chain_data, key_data = _order_pair(zone, live_dir, lock_fd, server=None, trust=True, ca=ca)
     gen_id = f'{int(clock())}-{secrets.token_hex(4)}'
     gen_dir = ensure_dir(gens_dir / gen_id)
     atomic(gen_dir / 'privkey.pem', key_data)
     atomic(gen_dir / 'fullchain.pem', chain_data)
     expected_der, _ = certificates.openssl('x509', '-in', str(gen_dir / 'fullchain.pem'), '-outform', 'DER')
-    with locked(route_lock):
-        require(read(state_dir / 'rollback.json', 4 << 20) is None, 'rollback pending')
-        old_current = os.readlink(current) if current.is_symlink() else None
-        old_link = _read_link(cert_path) if link_cert else None
-        first_switch = link_cert and read(switched, 4096) is None
+    try:
+        with locked(route_lock):
+            require(read(state_dir / 'rollback.json', 4 << 20) is None, 'rollback pending')
+            old_current = os.readlink(current) if current.is_symlink() else None
+            old_link = _read_link(cert_path) if link_cert else None
+            prior_record = _read_switch(switched, zone, cert_id) if link_cert else None
+            if link_cert and prior_record is None:
+                require(not _points_to(cert_path, current), 'invalid live link')
+            orig_previous = prior_record['previous'] if prior_record is not None else old_link
+            need_timer = link_cert and (prior_record is None or prior_record.get('phase') != 'active')
+            others = [p for p in (state_dir / 'wildcard').glob('*/live/switched.json') if p != switched]
 
-        def apply_fn():
-            atomic_symlink(current, Path('generations') / gen_id)
-            if link_cert:
-                _set_link(cert_path, current)
+            def apply_fn():
+                if link_cert and prior_record is None:
+                    atomic(switched, encode({'zone': zone, 'certificate': cert_id,
+                                             'previous': orig_previous, 'phase': 'pending'}))
+                atomic_symlink(current, Path('generations') / gen_id)
+                if link_cert:
+                    _set_link(cert_path, current)
 
-        def rollback_fn():
-            _set_link(current, old_current)
-            if link_cert:
-                _set_link(cert_path, old_link)
+            def rollback_fn():
+                _set_link(current, old_current)
+                if link_cert:
+                    _set_link(cert_path, old_link)
+                shutil.rmtree(gen_dir, ignore_errors=True)
+                atomic(live_dir / 'outcome.json', encode({'phase': 'failed', 'zone': zone}))
+
+            host = _active_host(state_dir, cert_id)
+            _transact(
+                fx, apply_fn, rollback_fn,
+                verify_fn=(lambda: fx.verify_served(host, expected_der)) if host else None,
+                timer=True if need_timer else None,
+                restore_timer=not others,
+                commit_fn=(lambda: atomic(switched, encode({
+                    'zone': zone, 'certificate': cert_id, 'previous': orig_previous, 'phase': 'active',
+                }))) if link_cert else None,
+                rollback_done_fn=(lambda: atomic(switched, None)) if (link_cert and prior_record is None) else None,
+            )
+    except BaseException:
+        if not (current.is_symlink() and current.resolve() == gen_dir.resolve()):
             shutil.rmtree(gen_dir, ignore_errors=True)
-            atomic(live_dir / 'outcome.json', encode({'phase': 'failed', 'zone': zone}))
-
-        host = _active_host(state_dir, cert_id)
-        _transact(fx, apply_fn, rollback_fn,
-                  verify_fn=(lambda: fx.verify_served(host, expected_der)) if host else None,
-                  timer=True if first_switch else None,
-                  commit_fn=(lambda: atomic(switched, encode({'zone': zone, 'certificate': cert_id, 'previous': old_link}))) if first_switch else None)
+        raise
     atomic(live_dir / 'outcome.json', encode({'phase': 'active', 'zone': zone, 'certificate': cert_id, 'generation': gen_id}))
     return gen_id
 
@@ -259,12 +302,7 @@ def revert(zone, *, state=None, certs=None, config=None, route_lock=None, effect
     certs_dir, fx = certs or (cfg_dir / 'certs'), effects or Nginx()
     name, cert_id = preview_zone(_grants(cfg_dir), zone)
     switched = state_dir / 'wildcard' / name / 'live' / 'switched.json'
-    require((raw := read(switched, 4096)) is not None, 'zone not switched')
-    record = read_json(raw)
-    previous = record.get('previous')
-    require(record.get('zone') == name and record.get('certificate') == cert_id
-            and 'previous' in record and (previous is None or (isinstance(previous, str) and previous)),
-            'invalid switch record')
+    require((record := _read_switch(switched, name, cert_id)) is not None, 'zone not switched')
     cert_path = certs_dir / cert_id
     with locked(route_lock or LOCK):
         require(read(state_dir / 'rollback.json', 4 << 20) is None, 'rollback pending')

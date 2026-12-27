@@ -147,14 +147,22 @@ def summary(names, check=False, *, refs=None):
         return dict(active=observe(active, base + '.timer'),
                     last_success=observe(last_success, base + '.service'))
 
+    def managed_wildcard():
+        try:
+            import wildcard
+        except ImportError:
+            return None, None
+        return wildcard.active_wildcard()
+
     paths = observe(load_paths, read, CONFIG) or {}
     wildcard_cert = paths.get('wildcard_certificate')
     renewal_timer = paths.get('renewal_timer')
     renewal_base = None if renewal_timer is None else renewal_timer.removesuffix('.timer')
-    import wildcard
-    managed_cert, managed_timer = observe(wildcard.active_wildcard) or (None, None)
-    if managed_timer is not None:
-        wildcard_cert, renewal_base = managed_cert, managed_timer
+    managed = observe(managed_wildcard)
+    if managed is None:
+        wildcard_cert = renewal_base = None
+    elif managed[1] is not None:
+        wildcard_cert, renewal_base = managed
 
     return dict(version=observe(version),
                 nginx_running=observe(active, 'nginx.service'),

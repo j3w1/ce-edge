@@ -51,6 +51,34 @@ def sign_csr(csr, ca, ca_key, out, days=60, extra_san=None):
     os.chmod(out, 0o644)
 
 
+def sign_expired_csr(csr, ca, ca_key, out):
+    work = out.parent / 'ca-expired'
+    work.mkdir(exist_ok=True)
+    (work / 'index.txt').write_text('')
+    (work / 'serial').write_text('1000\n')
+    cfg = work / 'ca.cnf'
+    cfg.write_text(f'''[ca]
+default_ca = test_ca
+[test_ca]
+dir = {work}
+database = $dir/index.txt
+new_certs_dir = $dir
+certificate = {ca}
+private_key = {ca_key}
+serial = $dir/serial
+default_days = 1
+default_md = sha256
+policy = policy_any
+copy_extensions = copy
+[policy_any]
+commonName = supplied
+''')
+    run('openssl', 'ca', '-batch', '-notext', '-config', str(cfg),
+        '-startdate', '200101000000Z', '-enddate', '200102000000Z',
+        '-in', str(csr), '-out', str(out))
+    os.chmod(out, 0o644)
+
+
 def issue_pair(folder, ca, ca_key, zone=ZONE, days=60):
     folder.mkdir(parents=True, exist_ok=True)
     key, csr = wildcard.make_request(zone, folder)
@@ -185,7 +213,9 @@ class WildcardTests(unittest.TestCase):
             popen.return_value.__enter__.return_value.wait.return_value = 0
             certificates.order(store, csr, self.tls_cfg, 7, server=wildcard.STAGING_SERVER, cert_name=ZONE)
             first_cmd = popen.call_args.args[0]
-            self.assertEqual(first_cmd[:4], ['lego', '--server', wildcard.STAGING_SERVER, 'run'])
+            self.assertEqual(first_cmd[:2], ['lego', 'run'])
+            self.assertGreater(first_cmd.index('--server'), first_cmd.index('run'))
+            self.assertEqual(first_cmd[first_cmd.index('--server') + 1], wildcard.STAGING_SERVER)
             self.assertNotIn('--renew-force', first_cmd)
             self.assertEqual(popen.call_args.kwargs['pass_fds'], (7,))
 
@@ -476,6 +506,174 @@ class WildcardTests(unittest.TestCase):
         reverted_health = fake_health()
         self.assertEqual(reverted_health['wildcard_expires_at'], legacy_end)
         self.assertIs(reverted_health['renewal']['active'], False)
+
+    def test_renew_recovers_already_expired_live_certificate(self):
+        effects = Mock()
+        order_fn, _ = self.fake_order(self.live_ca, self.live_ca_key, days=10)
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=order_fn):
+            wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=effects, ca=self.live_ca, clock=lambda: 1800000000)
+        live_dir = self.state / 'wildcard' / ZONE / 'live'
+        expired_dir = live_dir / 'generations' / 'expired-gen'
+        expired_dir.mkdir(mode=0o700, parents=True)
+        _, csr = wildcard.make_request(ZONE, expired_dir)
+        sign_expired_csr(csr, self.live_ca, self.live_ca_key, expired_dir / 'fullchain.pem')
+        csr.unlink()
+        wildcard.atomic_symlink(live_dir / 'current', Path('generations') / 'expired-gen')
+
+        self.assertTrue(wildcard.needs_renewal(live_dir / 'current' / 'fullchain.pem', ZONE))
+        order_fn2, calls = self.fake_order(self.live_ca, self.live_ca_key, days=60)
+        effects.reset_mock()
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=order_fn2):
+            renewed = wildcard.renew(state=self.state, certs=self.certs, config=self.config,
+                                     route_lock=self.route_lock, effects=effects,
+                                     ca=self.live_ca, clock=lambda: 1800000100)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(renewed['zones'][0]['action'], 'renewed')
+        self.assertFalse(wildcard.needs_renewal(live_dir / 'current' / 'fullchain.pem', ZONE))
+
+    def test_pending_switch_survives_interruption_and_masks_signals_on_rollback(self):
+        import signal
+        live_dir = self.state / 'wildcard' / ZONE / 'live'
+        switched = live_dir / 'switched.json'
+        observed_before_test = {}
+        rollback_signals = {}
+
+        def check_pending_during_test():
+            observed_before_test['record'] = json.loads(switched.read_bytes())
+            observed_before_test['link'] = os.readlink(self.certs / CERT_ID)
+
+        effects = Mock()
+        effects.test.side_effect = check_pending_during_test
+        order_fn, _ = self.fake_order(self.live_ca, self.live_ca_key, days=60)
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=order_fn):
+            wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=effects, ca=self.live_ca, clock=lambda: 1800000000)
+        self.assertEqual(observed_before_test['record'], {
+            'zone': ZONE, 'certificate': CERT_ID, 'previous': str(self.legacy), 'phase': 'pending',
+        })
+        self.assertEqual(observed_before_test['link'], str(live_dir / 'current'))
+        self.assertEqual(json.loads(switched.read_bytes())['phase'], 'active')
+
+        # Simulate interrupted switch (pending record left with certs/<id> pointing to live/current):
+        # re-switch preserves original previous and completes; revert on pending restores original previous.
+        gateway.atomic(switched, gateway.encode({
+            'zone': ZONE, 'certificate': CERT_ID, 'previous': str(self.legacy), 'phase': 'pending',
+        }))
+        self.assertEqual(wildcard.active_wildcard(state=self.state, certs=self.certs),
+                         (self.certs / CERT_ID / 'fullchain.pem', 'gateway-wildcard'))
+        effects2 = Mock()
+        order_fn2, _ = self.fake_order(self.live_ca, self.live_ca_key, days=60)
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=order_fn2):
+            wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=effects2, ca=self.live_ca, clock=lambda: 1800000100)
+        self.assertEqual(json.loads(switched.read_bytes()), {
+            'zone': ZONE, 'certificate': CERT_ID, 'previous': str(self.legacy), 'phase': 'active',
+        })
+        effects2.set_timer.assert_called_once_with(True)
+
+        # Revert also honours a pending record directly.
+        gateway.atomic(switched, gateway.encode({
+            'zone': ZONE, 'certificate': CERT_ID, 'previous': str(self.legacy), 'phase': 'pending',
+        }))
+        effects3 = Mock()
+        wildcard.revert(ZONE, state=self.state, certs=self.certs, config=self.config,
+                        route_lock=self.route_lock, effects=effects3)
+        self.assertEqual(os.readlink(self.certs / CERT_ID), str(self.legacy))
+        self.assertFalse(switched.exists())
+
+        # Refuses if certs/<id> points to live/current without a switch record.
+        wildcard.atomic_symlink(self.certs / CERT_ID, live_dir / 'current')
+        with patch.object(certificates, 'order') as no_order, \
+                self.assertRaisesRegex(gateway.Refused, 'invalid live link'):
+            wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=Mock(), ca=self.live_ca)
+        no_order.assert_not_called()
+        wildcard.atomic_symlink(self.certs / CERT_ID, self.legacy)
+
+        # Signals are masked during rollback, and failed rollback raises rollback incomplete keeping pending record.
+        def test_then_fail_rollback():
+            if not rollback_signals:
+                rollback_signals['first'] = True
+                raise RuntimeError('nginx -t failed')
+            rollback_signals['term'] = signal.getsignal(signal.SIGTERM)
+            rollback_signals['int'] = signal.getsignal(signal.SIGINT)
+            raise RuntimeError('rollback test failed')
+
+        bad = Mock()
+        bad.test.side_effect = test_then_fail_rollback
+        order_fn3, _ = self.fake_order(self.live_ca, self.live_ca_key, days=60)
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=order_fn3), \
+                self.assertRaisesRegex(gateway.Refused, 'rollback incomplete'):
+            wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=bad, ca=self.live_ca, clock=lambda: 1800000200)
+        self.assertEqual(rollback_signals['term'], signal.SIG_IGN)
+        self.assertEqual(rollback_signals['int'], signal.SIG_IGN)
+        self.assertNotEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        self.assertTrue(switched.exists())
+        self.assertEqual(json.loads(switched.read_bytes())['phase'], 'pending')
+
+    def test_failed_second_zone_keeps_timer_busy_cleans_gen_and_corrupt_record_fails_closed(self):
+        # Switch first zone, then fail second zone during set_timer(True): timer is NOT disabled.
+        second_zone, second_cert = 'second.example.com', 'second-wildcard.example.com'
+        self.grants['*.' + second_zone] = dict(self.grants[WILDCARD_KEY], certificate=second_cert)
+        gateway.atomic(self.config / 'grants.json', gateway.encode(self.grants))
+        os.symlink(str(self.legacy), self.certs / second_cert)
+
+        order_fn, _ = self.fake_order(self.live_ca, self.live_ca_key, days=60)
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=order_fn):
+            wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=Mock(), ca=self.live_ca, clock=lambda: 1800000000)
+
+        def second_order(store, csr, cfg, lock_fd, *, server=None, cert_name=None):
+            out = store / 'certificates'
+            out.mkdir(parents=True, exist_ok=True)
+            sign_csr(csr, self.live_ca, self.live_ca_key, out / (cert_name + '.crt'), days=60)
+
+        fx_second = Mock()
+        fx_second.set_timer.side_effect = RuntimeError('timer failed')
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=second_order), \
+                self.assertRaisesRegex(RuntimeError, 'timer failed'):
+            wildcard.switch(second_zone, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=fx_second, ca=self.live_ca, clock=lambda: 1800000050)
+        self.assertEqual([c.args for c in fx_second.set_timer.call_args_list], [(True,)])
+
+        # Busy route lock removes the unactivated generation directory.
+        gens = self.state / 'wildcard' / second_zone / 'live' / 'generations'
+        before_gens = set(gens.iterdir())
+        with gateway.locked(self.route_lock), \
+                patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=second_order), \
+                self.assertRaises(BlockingIOError):
+            wildcard.switch(second_zone, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=Mock(), ca=self.live_ca, clock=lambda: 1800000060)
+        self.assertEqual(set(gens.iterdir()), before_gens)
+
+        # Unreadable/corrupt switched.json fails closed to null in health.summary (never falls back to legacy).
+        gateway.atomic(self.state / 'wildcard' / ZONE / 'live' / 'switched.json', b'{bad json\n')
+
+        def live_cmd(*args):
+            if args[0] == 'openssl':
+                return subprocess.run(args, check=True, capture_output=True).stdout
+            if args[0] == 'systemctl':
+                return b'LoadState=loaded\nActiveState=active\n'
+            raise OSError
+
+        with patch.object(wildcard, 'STATE', self.state), patch.object(wildcard, 'CONFIG', self.config), \
+                patch.object(health, 'CONFIG', self.config), \
+                patch.object(health, 'VERSION', self.root / 'missing-version'), \
+                patch.object(health, 'command', side_effect=live_cmd), \
+                patch.object(health, 'kernel_pending', return_value=None):
+            summary = health.summary(['demo.' + ZONE], refs={'demo.' + ZONE: CERT_ID})
+        self.assertIsNone(summary['wildcard_expires_at'])
+        self.assertEqual(summary['renewal'], {'active': None, 'last_success': None})
 
     def test_no_new_caller_op_no_new_credential_and_daily_timer(self):
         client = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'ce-edge'))
