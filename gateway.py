@@ -18,6 +18,8 @@ NAME_LIMIT = 256
 CONFIG = Path('/etc/ce-edge')
 STATE = Path('/var/lib/ce-edge')
 LOCK = Path('/run/ce-preview-edge.lock')
+PATHS_FILE = '/etc/ce-edge/paths.json'
+PATH_KEYS = frozenset({'tls_lock', 'wildcard_certificate', 'renewal_timer'})
 KINDS = {'route.preview.set': 'preview', 'route.site.set': 'site', 'route.private.set': 'private'}
 LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
 
@@ -78,6 +80,42 @@ def read(path, limit=2**20):
         data = stream.read(limit + 1)
         require(len(data) <= limit, 'file too large')
         return data
+
+
+def load_paths(reader=read, config=CONFIG):
+    try:
+        raw = reader(config / 'paths.json', 4096)
+    except (OSError, Refused):
+        raise Refused(f'{PATHS_FILE}: unreadable or untrusted (tls_lock required)') from None
+    require(raw is not None, f'{PATHS_FILE}: missing (tls_lock required)')
+    try:
+        doc = read_json(raw)
+    except ValueError:
+        raise Refused(f'{PATHS_FILE}: malformed JSON (tls_lock required)') from None
+    require(isinstance(doc, dict), f'{PATHS_FILE}: expected JSON object (tls_lock required)')
+    require(set(doc) <= PATH_KEYS,
+            f'{PATHS_FILE}: unknown key (allowed: tls_lock, wildcard_certificate, renewal_timer)')
+    require('tls_lock' in doc and doc['tls_lock'] is not None,
+            f'{PATHS_FILE}: missing required tls_lock')
+    lock = doc['tls_lock']
+    require(isinstance(lock, str) and len(lock) <= 256 and '..' not in lock and
+            re.fullmatch(r'/run/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*\.lock', lock),
+            f'{PATHS_FILE}: invalid tls_lock')
+    wildcard = doc.get('wildcard_certificate')
+    if wildcard is not None:
+        require(isinstance(wildcard, str) and len(wildcard) <= 256 and '..' not in wildcard and
+                re.fullmatch(r'/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)+[A-Za-z0-9][A-Za-z0-9._-]*\.(?:pem|crt)', wildcard),
+                f'{PATHS_FILE}: invalid wildcard_certificate')
+    renewal = doc.get('renewal_timer')
+    if renewal is not None:
+        base = renewal[:-6] if isinstance(renewal, str) and renewal.endswith('.timer') else ''
+        require(isinstance(renewal, str) and len(renewal) <= 128 and '..' not in renewal and
+                re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@-]*\.timer', renewal) and
+                base.count('@') <= 1 and not base.endswith(('.', '@')) and '@.' not in base,
+                f'{PATHS_FILE}: invalid renewal_timer')
+    return dict(tls_lock=Path(lock),
+                wildcard_certificate=None if wildcard is None else Path(wildcard),
+                renewal_timer=renewal)
 
 
 def atomic(path, data):
