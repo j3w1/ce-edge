@@ -87,9 +87,14 @@ def settings():
     return cfg
 
 
-def credentials():
-    path = CONFIG / 'credentials.json'
-    require(stat.S_IMODE(path.lstat().st_mode) == 0o600, 'unsafe credential permissions')
+def credentials(config=None):
+    path = (config or CONFIG) / 'credentials.json'
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise Refused('credentials missing') from None
+    require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600,
+            'unsafe credential permissions')
     values = read_json(read(path, 4096))
     require(set(values) == {'NAMECHEAP_API_USER', 'NAMECHEAP_API_KEY'}
             and all(isinstance(v, str) and v for v in values.values()), 'invalid credentials')

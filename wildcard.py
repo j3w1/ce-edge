@@ -1,16 +1,25 @@
 """Root-only wildcard certificate staging, live switch, revert and daily renewal."""
 import argparse
+from collections import Counter
+from http.client import HTTPException
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -22,6 +31,218 @@ import rpc
 
 STAGING_SERVER = 'https://acme-staging-v02.api.letsencrypt.org/directory'
 TIMER, RENEW_BEFORE, PAIR = 'gateway-wildcard.timer', 30 * 86400, ('fullchain.pem', 'privkey.pem')
+DNS_SCHEMA, DNS_LIMIT = 'ce-edge-dns-records/v1', 2 << 20
+NAMECHEAP_URL = 'https://api.namecheap.com/xml.response'
+NAMECHEAP_NS = 'http://api.namecheap.com/xml.response'
+NAMECHEAP_IP_URL = 'https://dynamicdns.park-your-domain.com/getip'
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, 'redirect refused', headers, fp)
+
+
+def _https_opener(context=None):
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect(),
+        urllib.request.HTTPSHandler(context=context or ssl.create_default_context()))
+
+
+def discover_client_ip(*, ip_url=NAMECHEAP_IP_URL, opener=None):
+    require(urllib.parse.urlparse(ip_url).scheme == 'https', 'dns client ip failed')
+    try:
+        with (opener or _https_opener()).open(urllib.request.Request(ip_url, method='GET'), timeout=10) as resp:
+            require(resp.status == 200 and len(raw := resp.read(65)) <= 64, 'dns client ip failed')
+            return str(ipaddress.IPv4Address(raw.decode('ascii').strip()))
+    except Refused:
+        raise
+    except (OSError, urllib.error.URLError, HTTPException, ValueError):
+        raise Refused('dns client ip failed') from None
+
+
+def find_domain(zone, resolvers):
+    labels = hostname(zone).split('.')
+    require(isinstance(resolvers, list) and resolvers, 'dns domain lookup failed')
+    for idx in range(len(labels) - 1):
+        candidate, answered = '.'.join(labels[idx:]), False
+        for resolver in resolvers:
+            try:
+                proc = subprocess.run(
+                    ['dig', '@' + resolver.split(':', 1)[0], '+time=3', '+tries=1',
+                     '+noall', '+answer', '+comments', candidate, 'SOA'],
+                    input=b'', capture_output=True, env=certificates.ENV, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode != 0 or (b'status: NOERROR,' not in proc.stdout and b'status: NXDOMAIN,' not in proc.stdout):
+                continue
+            answered = True
+            for line in proc.stdout.decode('ascii', errors='replace').splitlines():
+                parts = line.split()
+                if (len(parts) >= 5 and not line.startswith(';') and parts[0].rstrip('.').lower() == candidate
+                        and parts[2].upper() == 'IN' and parts[3].upper() == 'SOA'):
+                    return candidate
+            break
+        require(answered, 'dns domain lookup failed')
+    raise Refused('dns domain lookup failed')
+
+
+def challenge_host_name(zone, domain):
+    zone, domain = hostname(zone), hostname(domain)
+    if zone == domain:
+        return '_acme-challenge'
+    require(zone.endswith('.' + domain), 'dns domain mismatch')
+    sub = zone[:-len(domain) - 1]
+    require(sub and not sub.startswith('.') and not sub.endswith('.'), 'dns domain mismatch')
+    return '_acme-challenge.' + sub
+
+
+def _xml_tag(elem):
+    if elem.tag.startswith('{'):
+        ns, _, local = elem.tag[1:].partition('}')
+        require(ns == NAMECHEAP_NS, 'dns record read failed')
+        return local
+    return elem.tag
+
+
+def _record_key(rec):
+    return (rec['name'], rec['type'], rec['address'], rec['ttl'], -1 if rec['mx_pref'] is None else rec['mx_pref'])
+
+
+def _validate_record(rec):
+    require(isinstance(rec, dict) and set(rec) == {'name', 'type', 'address', 'ttl', 'mx_pref'}
+            and isinstance(rec['name'], str) and rec['name'] != '' and rec['name'] == rec['name'].strip().lower()
+            and isinstance(rec['type'], str) and rec['type'] != '' and rec['type'] == rec['type'].strip().upper()
+            and isinstance(rec['address'], str) and type(rec['ttl']) is int and rec['ttl'] >= 0
+            and ((type(rec['mx_pref']) is int and rec['mx_pref'] >= 0) if rec['type'] == 'MX' else rec['mx_pref'] is None),
+            'invalid dns record')
+    return rec
+
+
+def parse_namecheap_hosts(xml_bytes, expected_domain):
+    expected = hostname(expected_domain)
+    require(isinstance(xml_bytes, (bytes, bytearray)) and 0 < len(xml_bytes) <= DNS_LIMIT, 'dns record read failed')
+    upper = bytes(xml_bytes).upper()
+    require(b'<!DOCTYPE' not in upper and b'<!ENTITY' not in upper, 'dns record read failed')
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        raise Refused('dns record read failed') from None
+    require(_xml_tag(root) == 'ApiResponse' and root.attrib.get('Status', '').upper() == 'OK', 'dns record read failed')
+    cmds = []
+    for child in root:
+        local = _xml_tag(child)
+        if local == 'Errors':
+            require(not any(_xml_tag(err) == 'Error' for err in child), 'dns record read failed')
+        elif local == 'CommandResponse':
+            cmds.append(child)
+    require(len(cmds) == 1 and cmds[0].attrib.get('Type', '').lower() == 'namecheap.domains.dns.gethosts',
+            'dns record read failed')
+    results = [el for el in cmds[0] if _xml_tag(el) == 'DomainDNSGetHostsResult']
+    require(len(results) == 1 and results[0].attrib.get('Domain', '').strip().rstrip('.').lower() == expected,
+            'dns record read failed')
+    res = results[0]
+    if 'IsUsingOurDNS' in res.attrib:
+        require(res.attrib['IsUsingOurDNS'].strip().lower() == 'true', 'domain not using provider dns')
+    records = []
+    for el in res:
+        if _xml_tag(el) != 'host':
+            continue
+        raw_name, raw_type, raw_addr, raw_ttl = (el.attrib.get(k) for k in ('Name', 'Type', 'Address', 'TTL'))
+        require(isinstance(raw_name, str) and raw_name != '' and raw_name == raw_name.strip()
+                and isinstance(raw_type, str) and raw_type != '' and raw_type == raw_type.strip()
+                and isinstance(raw_addr, str) and isinstance(raw_ttl, str) and re.fullmatch(r'[0-9]+', raw_ttl),
+                'dns record read failed')
+        rtype, mx_pref = raw_type.upper(), None
+        if rtype == 'MX':
+            raw_mx = el.attrib.get('MXPref')
+            require(isinstance(raw_mx, str) and re.fullmatch(r'[0-9]+', raw_mx), 'dns record read failed')
+            mx_pref = int(raw_mx)
+        records.append({'name': raw_name.lower(), 'type': rtype, 'address': raw_addr,
+                        'ttl': int(raw_ttl), 'mx_pref': mx_pref})
+    records.sort(key=_record_key)
+    return {'domain': expected, 'email_type': (res.attrib.get('EmailType') or '').strip().upper(), 'records': records}
+
+
+def read_dns_records(zone, cfg, creds, *, domain=None, api_url=NAMECHEAP_URL, ip_url=NAMECHEAP_IP_URL, opener=None):
+    target_domain = hostname(domain) if domain is not None else find_domain(zone, cfg['resolvers'])
+    challenge_host_name(zone, target_domain)
+    sld, tld = target_domain.split('.', 1)
+    require(urllib.parse.urlparse(api_url).scheme == 'https', 'dns record read failed')
+    require(isinstance(creds, dict) and set(creds) == {'NAMECHEAP_API_USER', 'NAMECHEAP_API_KEY'}
+            and all(isinstance(v, str) and v for v in creds.values()), 'invalid credentials')
+    client = opener or _https_opener()
+    body = urllib.parse.urlencode({
+        'ApiUser': creds['NAMECHEAP_API_USER'], 'ApiKey': creds['NAMECHEAP_API_KEY'],
+        'UserName': creds['NAMECHEAP_API_USER'], 'ClientIp': discover_client_ip(ip_url=ip_url, opener=client),
+        'Command': 'namecheap.domains.dns.getHosts', 'SLD': sld, 'TLD': tld,
+    }).encode('utf-8')
+    req = urllib.request.Request(api_url, data=body, method='POST',
+                                 headers={'Content-Type': 'application/x-www-form-urlencoded'})
+    try:
+        with client.open(req, timeout=30) as resp:
+            require(resp.status == 200 and len(raw := resp.read(DNS_LIMIT + 1)) <= DNS_LIMIT, 'dns record read failed')
+    except Refused:
+        raise
+    except (OSError, urllib.error.URLError, HTTPException, ValueError):
+        raise Refused('dns record read failed') from None
+    return parse_namecheap_hosts(raw, target_domain)
+
+
+def save_dns_records(store, zone, snapshot, *, clock=time.time):
+    dns_dir, domain = ensure_dir(store / 'dns'), hostname(snapshot['domain'])
+    challenge_host_name(zone, domain)
+    require(isinstance(snapshot.get('email_type'), str), 'invalid dns record')
+    records = sorted((_validate_record(dict(r)) for r in snapshot['records']), key=_record_key)
+    data = encode({'schema': DNS_SCHEMA, 'zone': hostname(zone), 'domain': domain,
+                   'saved_at': int(clock()), 'email_type': snapshot['email_type'], 'records': records})
+    for _ in range(8):
+        path = dns_dir / f'{int(clock())}-{secrets.token_hex(6)}.json'
+        if not path.exists():
+            atomic(path, data)
+            return path
+    raise Refused('dns snapshot failed')
+
+
+def load_saved_dns_records(path, zone):
+    require((raw := read(path, DNS_LIMIT)) is not None, 'saved dns list missing')
+    try:
+        doc = read_json(raw)
+    except ValueError:
+        raise Refused('invalid saved dns list') from None
+    require(isinstance(doc, dict) and set(doc) == {'schema', 'zone', 'domain', 'saved_at', 'email_type', 'records'}
+            and doc['schema'] == DNS_SCHEMA and doc['zone'] == hostname(zone)
+            and type(doc['saved_at']) is int and isinstance(doc['email_type'], str)
+            and isinstance(doc['records'], list), 'invalid saved dns list')
+    challenge_host_name(zone, doc['domain'])
+    doc['records'] = [_validate_record(r) for r in doc['records']]
+    return doc
+
+
+def diff_dns_records(saved, current, *, challenge_host=None):
+    before_c = Counter(_record_key(r) for r in saved['records'])
+    after_c = Counter(_record_key(r) for r in current['records'])
+    missing_c, added_c = before_c - after_c, after_c - before_c
+    if challenge_host is not None:
+        for key in [k for k in added_c if k[0] == challenge_host and k[1] == 'TXT']:
+            del added_c[key]
+    missing_p, added_p = Counter(), Counter()
+    for k, c in missing_c.items():
+        missing_p[(k[0], k[1])] += c
+    for k, c in added_c.items():
+        added_p[(k[0], k[1])] += c
+    changes = []
+    if saved['email_type'] != current['email_type']:
+        changes.append(f'changed EmailType {saved["email_type"] or "none"} -> {current["email_type"] or "none"}')
+    for name, rtype in sorted(missing_p.keys() | added_p.keys()):
+        m, a = missing_p[(name, rtype)], added_p[(name, rtype)]
+        n = min(m, a)
+        changes.extend([f'changed {rtype} {name}'] * n + [f'lost {rtype} {name}'] * (m - n)
+                       + [f'added {rtype} {name}'] * (a - n))
+    return changes
+
+
+def format_dns_error(prefix, changes, saved_path):
+    return f"{prefix}: {', '.join(changes)} (saved: {saved_path})"
 
 
 def atomic_symlink(link, target):
@@ -183,17 +404,46 @@ def _transact(fx, apply_fn, rollback_fn, *, verify_fn=None, timer=None,
         raise
 
 
-def _order_pair(zone, store, lock_fd, *, server=None, trust=True, ca=None):
+def _order_pair(zone, store, lock_fd, *, server=None, trust=True, ca=None, cfg_dir=None, clock=time.time):
     ensure_dir(store)
     issued, outcome = store / 'certificates' / (zone + '.crt'), store / 'outcome.json'
     atomic(outcome, encode({'phase': 'preflight'}))
     cfg, before = certificates.settings(), read(issued, 65536)
+    creds = certificates.credentials(cfg_dir)
+    dns_before = read_dns_records(zone, cfg, creds)
+    saved_path = save_dns_records(store, zone, dns_before, clock=clock)
     with tempfile.TemporaryDirectory(dir=store) as work:
         key_path, csr_path = make_request(zone, Path(work))
         csr_data, key_data = read(csr_path, 8192), read(key_path, 8192)
         require(csr_data and key_data, 'key generation failed')
+        saved_copy = load_saved_dns_records(saved_path, zone)
+        try:
+            dns_ready = read_dns_records(zone, cfg, creds, domain=saved_copy['domain'])
+        except Refused as err:
+            atomic(outcome, encode({'phase': 'dns-check-failed'}))
+            raise Refused(f'{err} before order (saved: {saved_path})') from None
+        if pre_diff := diff_dns_records(saved_copy, dns_ready, challenge_host=None):
+            atomic(outcome, encode({'phase': 'dns-changed-before-order'}))
+            raise Refused(format_dns_error('dns records changed before order', pre_diff, saved_path))
         atomic(outcome, encode({'phase': 'order'}))
-        certificates.order(store, csr_path, cfg, lock_fd, server=server, cert_name=zone)
+        order_err = None
+        try:
+            certificates.order(store, csr_path, cfg, lock_fd, server=server, cert_name=zone)
+        except Exception as err:
+            order_err = err
+        try:
+            dns_after = read_dns_records(zone, cfg, creds, domain=saved_copy['domain'])
+        except Refused as err:
+            atomic(outcome, encode({'phase': 'dns-check-failed'}))
+            prefix = f'order failed; {err}' if order_err else str(err)
+            raise Refused(f'{prefix} (saved: {saved_path})') from None
+        challenge = challenge_host_name(zone, saved_copy['domain'])
+        if post_diff := diff_dns_records(saved_copy, dns_after, challenge_host=challenge):
+            atomic(outcome, encode({'phase': 'dns-changed-after-order'}))
+            prefix = 'order failed; dns records changed after order' if order_err else 'dns records changed after order'
+            raise Refused(format_dns_error(prefix, post_diff, saved_path))
+        if order_err is not None:
+            raise order_err
         atomic(outcome, encode({'phase': 'verify'}))
         chain_data = read(issued, 65536)
         require(chain_data and chain_data != before, 'no fresh certificate')
@@ -213,7 +463,7 @@ def _read_switch(path, zone, cert_id):
     return record
 
 
-def _activate(zone, cert_id, lock_fd, *, link_cert, state_dir, certs_dir, route_lock, fx, ca, clock):
+def _activate(zone, cert_id, lock_fd, *, link_cert, state_dir, certs_dir, route_lock, fx, ca, clock, cfg_dir=None):
     live_dir = ensure_dir(ensure_dir(ensure_dir(ensure_dir(state_dir) / 'wildcard') / zone) / 'live')
     gens_dir, current, switched = ensure_dir(live_dir / 'generations'), live_dir / 'current', live_dir / 'switched.json'
     require(current.is_symlink() or not current.exists(), 'invalid live link')
@@ -223,7 +473,8 @@ def _activate(zone, cert_id, lock_fd, *, link_cert, state_dir, certs_dir, route_
         _read_link(cert_path)
         if _read_switch(switched, zone, cert_id) is None:
             require(not _points_to(cert_path, current), 'invalid live link')
-    chain_data, key_data = _order_pair(zone, live_dir, lock_fd, server=None, trust=True, ca=ca)
+    chain_data, key_data = _order_pair(zone, live_dir, lock_fd, server=None, trust=True, ca=ca,
+                                       cfg_dir=cfg_dir, clock=clock)
     gen_id = f'{int(clock())}-{secrets.token_hex(4)}'
     gen_dir = ensure_dir(gens_dir / gen_id)
     atomic(gen_dir / 'privkey.pem', key_data)
@@ -274,12 +525,13 @@ def _activate(zone, cert_id, lock_fd, *, link_cert, state_dir, certs_dir, route_
     return gen_id
 
 
-def stage(zone, *, state=None, config=None, ca=None, server=STAGING_SERVER):
+def stage(zone, *, state=None, config=None, ca=None, server=STAGING_SERVER, clock=time.time):
     cfg_dir, state_dir = config or CONFIG, state or STATE
     name, _ = preview_zone(_grants(cfg_dir), zone)
     with locked(tls_lock_path(cfg_dir)) as lock_fd:
         store = ensure_dir(ensure_dir(ensure_dir(ensure_dir(state_dir) / 'wildcard') / name) / 'staging')
-        chain_data, key_data = _order_pair(name, store, lock_fd, server=server, trust=False, ca=ca)
+        chain_data, key_data = _order_pair(name, store, lock_fd, server=server, trust=False, ca=ca,
+                                           cfg_dir=config, clock=clock)
         atomic(store / 'privkey.pem', key_data)
         atomic(store / 'fullchain.pem', chain_data)
         atomic(store / 'outcome.json', encode({'phase': 'verified', 'mode': 'staging', 'zone': name}))
@@ -292,7 +544,7 @@ def switch(zone, *, state=None, certs=None, config=None, route_lock=None, effect
     with locked(tls_lock_path(cfg_dir)) as lock_fd:
         gen_id = _activate(name, cert_id, lock_fd, link_cert=True, state_dir=state_dir,
                            certs_dir=certs or (cfg_dir / 'certs'), route_lock=route_lock or LOCK,
-                           fx=effects or Nginx(), ca=ca, clock=clock)
+                           fx=effects or Nginx(), ca=ca, clock=clock, cfg_dir=config)
         return {'mode': 'live', 'zone': name, 'certificate': cert_id, 'generation': gen_id}
 
 
@@ -346,7 +598,8 @@ def renew(zone=None, *, state=None, certs=None, config=None, route_lock=None,
                 results.append({'zone': name, 'action': 'skip'})
                 continue
             gen_id = _activate(name, cert_id, lock_fd, link_cert=False, state_dir=state_dir, certs_dir=certs_dir,
-                               route_lock=route_lock or LOCK, fx=effects or Nginx(), ca=ca, clock=clock)
+                               route_lock=route_lock or LOCK, fx=effects or Nginx(), ca=ca, clock=clock,
+                               cfg_dir=config)
             results.append({'zone': name, 'action': 'renewed', 'generation': gen_id})
     return {'mode': 'renew', 'zones': results}
 
