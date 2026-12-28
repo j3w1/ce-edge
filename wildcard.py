@@ -548,21 +548,37 @@ def switch(zone, *, state=None, certs=None, config=None, route_lock=None, effect
         return {'mode': 'live', 'zone': name, 'certificate': cert_id, 'generation': gen_id}
 
 
+def _has_cert_pair(target):
+    try:
+        return target.is_dir() and all((target / f).is_file() for f in PAIR)
+    except OSError:
+        return False
+
+
 def revert(zone, *, state=None, certs=None, config=None, route_lock=None, effects=None):
     cfg_dir, state_dir = config or CONFIG, state or STATE
     certs_dir, fx = certs or (cfg_dir / 'certs'), effects or Nginx()
     name, cert_id = preview_zone(_grants(cfg_dir), zone)
     switched = state_dir / 'wildcard' / name / 'live' / 'switched.json'
-    require((record := _read_switch(switched, name, cert_id)) is not None, 'zone not switched')
+    require(_read_switch(switched, name, cert_id) is not None, 'zone not switched')
     cert_path = certs_dir / cert_id
     with locked(route_lock or LOCK):
         require(read(state_dir / 'rollback.json', 4 << 20) is None, 'rollback pending')
+        require((record := _read_switch(switched, name, cert_id)) is not None, 'zone not switched')
+        previous = record['previous']
+        target = None if previous is None else cert_path.parent / previous
+        require(previous is not None
+                and os.path.normpath(os.path.join(str(cert_path.parent), previous)) != os.path.normpath(str(cert_path))
+                and not _points_to(target, cert_path)
+                and _has_cert_pair(target),
+                'previous certificate target missing')
         current_link = _read_link(cert_path)
         host = _active_host(state_dir, cert_id)
         others = [p for p in (state_dir / 'wildcard').glob('*/live/switched.json') if p != switched]
 
         def verify_fn():
-            if host and (cert_path / 'fullchain.pem').exists():
+            if host:
+                require((cert_path / 'fullchain.pem').is_file(), 'previous certificate target missing')
                 der, _ = certificates.openssl('x509', '-in', str(cert_path / 'fullchain.pem'), '-outform', 'DER')
                 fx.verify_served(host, der)
 
@@ -570,7 +586,7 @@ def revert(zone, *, state=None, certs=None, config=None, route_lock=None, effect
             atomic(switched, encode(record))
             _set_link(cert_path, current_link)
 
-        _transact(fx, lambda: _set_link(cert_path, record['previous']),
+        _transact(fx, lambda: _set_link(cert_path, previous),
                   rollback_revert,
                   verify_fn=verify_fn, timer=False if not others else None,
                   commit_fn=lambda: atomic(switched, None))

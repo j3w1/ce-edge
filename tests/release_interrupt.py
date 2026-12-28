@@ -16,13 +16,17 @@ steps = []
 
 
 def after(label):
-    with gateway.LOCK.open('rb') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass
-        else:
-            raise AssertionError('route lock was dropped at ' + label)
+    locks = (gateway.LOCK,) if step == 'rpc' else (gateway.LOCK, release.OLD_LOCK)
+    if step == 'rpc':
+        assert not release.OLD_LOCK.exists(), 'rpc used old lock at ' + label
+    for path in locks:
+        with path.open('rb') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError(f'route lock {path} was dropped at {label}')
     steps.append(label)
     if label.startswith('fsync ') and len(steps) <= 2:
         steps.pop()

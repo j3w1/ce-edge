@@ -10,7 +10,10 @@ import tempfile
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(PACKAGE))
-from gateway import CONFIG, LOCK, PATHS_FILE, STATE, SCHEMA, atomic, encode, load_paths, locked, read, read_json, require
+from gateway import (CONFIG, LOCK, PATHS_FILE, STATE, SCHEMA, Refused, atomic,
+                     encode, load_paths, locked, read, read_json, require)
+
+OLD_LOCK = Path('/run/ce-preview-edge.lock')
 
 LIB = Path('/usr/local/lib/ce-edge')
 UNITS = Path('/etc/systemd/system')
@@ -275,60 +278,72 @@ def receipt(path):
     return read_json(data) if data else None
 
 
+def active_uses_old_lock():
+    try:
+        data = read(FILES['gateway.py'])
+    except (OSError, Refused):
+        return True
+    return data is not None and str(OLD_LOCK).encode() in data
+
+
 def main(step):
     require(os.geteuid() == 0, 'root required')
     os.chdir(PACKAGE)
-    with locked(LOCK):
-        STATE.mkdir(mode=0o700, exist_ok=True)
-        sync(STATE.parent)
-        WORK.mkdir(mode=0o700, exist_ok=True)
-        sync(STATE)
-        identity = [read(PACKAGE / n).decode().strip() for n in ('VERSION', 'COMMIT')]
-        pending = receipt(PENDING)
-        if pending:
-            require(pending['id'] == identity, 'another release pending')
-        if step == 'undo':
-            current = pending or receipt(VERIFIED)
-            if current and current['id'] == identity:
-                restore(current, PENDING if pending else VERIFIED)
-            else:
-                print('After undo:', version())
-            return
-        verified = receipt(VERIFIED)
-        if step == 'install':
-            require(not pending, 'undo unfinished update first')
-            require(not verified or verified['id'] != identity, 'already installed')
-            try:
-                atomic(PENDING, encode(dict(id=identity, new=staged(), checked=False)))
-            except BaseException:
-                atomic(PENDING, None)
-                raise
-            return
-        if step == 'try':
-            require(not pending and verified and verified['id'] == identity, 'switch on first')
-            current = baseline()
-            require(current['files'] == verified['new'], 'installed files changed')
-            for key in ('config', 'routes', 'sites'):
-                verified['before'][key] = current[key]
-            # A failed repeat trial undoes the installed release itself.
-            verified['prior'] = None
-            try:
-                atomic(PENDING, encode(verified))
-                check(verified)
-                verify(verified, *sys.argv[1:])
-            except BaseException:
-                recover(verified)
-                raise
-            return
-        require(pending and 'before' not in pending, 'install first or undo interrupted update')
+    with locked(LOCK), locked(OLD_LOCK):
         try:
-            check(pending)
-            if step == 'check':
-                pending['checked'] = True
-                atomic(PENDING, encode(pending))
-            else:
-                require(pending['checked'], 'check first')
-                activate(pending, *sys.argv[1:])
-        except BaseException:
-            recover(pending)
-            raise
+            STATE.mkdir(mode=0o700, exist_ok=True)
+            sync(STATE.parent)
+            WORK.mkdir(mode=0o700, exist_ok=True)
+            sync(STATE)
+            identity = [read(PACKAGE / n).decode().strip() for n in ('VERSION', 'COMMIT')]
+            pending = receipt(PENDING)
+            if pending:
+                require(pending['id'] == identity, 'another release pending')
+            if step == 'undo':
+                current = pending or receipt(VERIFIED)
+                if current and current['id'] == identity:
+                    restore(current, PENDING if pending else VERIFIED)
+                else:
+                    print('After undo:', version())
+                return
+            verified = receipt(VERIFIED)
+            if step == 'install':
+                require(not pending, 'undo unfinished update first')
+                require(not verified or verified['id'] != identity, 'already installed')
+                try:
+                    atomic(PENDING, encode(dict(id=identity, new=staged(), checked=False)))
+                except BaseException:
+                    atomic(PENDING, None)
+                    raise
+                return
+            if step == 'try':
+                require(not pending and verified and verified['id'] == identity, 'switch on first')
+                current = baseline()
+                require(current['files'] == verified['new'], 'installed files changed')
+                for key in ('config', 'routes', 'sites'):
+                    verified['before'][key] = current[key]
+                # A failed repeat trial undoes the installed release itself.
+                verified['prior'] = None
+                try:
+                    atomic(PENDING, encode(verified))
+                    check(verified)
+                    verify(verified, *sys.argv[1:])
+                except BaseException:
+                    recover(verified)
+                    raise
+                return
+            require(pending and 'before' not in pending, 'install first or undo interrupted update')
+            try:
+                check(pending)
+                if step == 'check':
+                    pending['checked'] = True
+                    atomic(PENDING, encode(pending))
+                else:
+                    require(pending['checked'], 'check first')
+                    activate(pending, *sys.argv[1:])
+            except BaseException:
+                recover(pending)
+                raise
+        finally:
+            if not PENDING.exists() and not active_uses_old_lock():
+                OLD_LOCK.unlink(missing_ok=True)

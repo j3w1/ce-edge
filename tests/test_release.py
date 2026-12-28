@@ -91,3 +91,101 @@ class Release(unittest.TestCase):
         for bad in ('../v0.1.0', '0.1.0\n', 'v0.1.0'):
             with self.assertRaises(ValueError):
                 release.build_archive(sha, bad, archive)
+
+    def test_release_holds_both_locks_and_cleans_old_lock(self):
+        import sys
+        import gateway
+
+        prev_bytecode = sys.dont_write_bytecode
+        prev_path = sys.path.copy()
+        try:
+            mod_spec = importlib.util.spec_from_file_location('gateway_release', 'scripts/release.py')
+            mod = importlib.util.module_from_spec(mod_spec)
+            mod_spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = prev_bytecode
+            sys.path[:] = prev_path
+
+        self.assertEqual(mod.LOCK, Path('/run/ce-edge.lock'))
+        self.assertEqual(mod.OLD_LOCK, Path('/run/ce-preview-edge.lock'))
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pkg = root / 'pkg'
+            pkg.mkdir()
+            for fname, body in (('VERSION', '0.1.4\n'), ('COMMIT', 'a' * 40 + '\n')):
+                p = pkg / fname
+                p.write_text(body)
+                p.chmod(0o644)
+            state = root / 'state'
+            work = state / 'release-state'
+            pending = work / 'pending.json'
+            verified = work / 'verified.json'
+            new_lock = root / 'ce-edge.lock'
+            old_lock = root / 'ce-preview-edge.lock'
+            gw_file = root / 'gateway.py'
+
+            class FakeOs:
+                def __getattr__(self, name):
+                    return getattr(os, name)
+
+                @staticmethod
+                def geteuid():
+                    return 0
+
+                @staticmethod
+                def chdir(_path):
+                    pass
+
+            with patch.object(mod, 'os', FakeOs()), \
+                    patch.object(mod, 'PACKAGE', pkg), \
+                    patch.object(mod, 'STATE', state), \
+                    patch.object(mod, 'WORK', work), \
+                    patch.object(mod, 'PENDING', pending), \
+                    patch.object(mod, 'VERIFIED', verified), \
+                    patch.object(mod, 'LOCK', new_lock), \
+                    patch.object(mod, 'OLD_LOCK', old_lock), \
+                    patch.object(mod, 'FILES', {'gateway.py': gw_file}), \
+                    patch.object(mod, 'sync'), \
+                    patch.object(mod, 'version', return_value='uninstalled'), \
+                    patch('builtins.print'):
+                # Holding either lock refuses release work and leaves the old lock file intact.
+                with gateway.locked(old_lock):
+                    with self.assertRaises(BlockingIOError):
+                        mod.main('undo')
+                self.assertTrue(old_lock.exists())
+
+                with gateway.locked(new_lock):
+                    with self.assertRaises(BlockingIOError):
+                        mod.main('undo')
+                self.assertTrue(old_lock.exists())
+
+                # While the active gateway still uses the old lock name, keep old_lock in place.
+                gw_file.write_text(f"LOCK = Path('{old_lock}')\n")
+                gw_file.chmod(0o644)
+                self.assertTrue(mod.active_uses_old_lock())
+                mod.main('undo')
+                self.assertTrue(old_lock.exists())
+
+                # An untrusted active gateway.py fails closed and keeps old_lock.
+                gw_file.chmod(0o666)
+                self.assertTrue(mod.active_uses_old_lock())
+                mod.main('undo')
+                self.assertTrue(old_lock.exists())
+
+                # While a pending update receipt exists, keep old_lock until settled.
+                gw_file.write_text(f"LOCK = Path('{new_lock}')\n")
+                gw_file.chmod(0o644)
+                self.assertFalse(mod.active_uses_old_lock())
+                work.mkdir(parents=True, exist_ok=True)
+                pending.write_text(json.dumps({'id': ['0.1.3', 'b' * 40]}))
+                pending.chmod(0o644)
+                with self.assertRaisesRegex(gateway.Refused, 'another release pending'):
+                    mod.main('undo')
+                self.assertTrue(old_lock.exists())
+                pending.unlink()
+
+                # Once active gateway uses the new lock and no pending receipt remains, old_lock is removed.
+                mod.main('undo')
+                self.assertFalse(old_lock.exists())
+                self.assertTrue(new_lock.exists())

@@ -25,7 +25,7 @@ Send a single UTF-8 JSON object of at most 32,768 bytes, then close stdin within
 | `api_version` | Required string `ce-edge/v1` |
 | `op` | Required operation string from the sections below |
 | `params` | Required object containing exactly the fields shown for the operation |
-| `check` | Optional JSON boolean, default `false`. True validates and plans without changing gateway state, reloading, probing or placing an order. Taking the shared lock can create the empty runtime lock file `/run/ce-preview-edge.lock` |
+| `check` | Optional JSON boolean, default `false`. True validates and plans without changing gateway state, reloading, probing or placing an order. Taking the shared lock can create the empty runtime lock file `/run/ce-edge.lock` |
 
 A successful reply has `api_version`, `ok: true` and a `result` object. A refusal has `api_version`, `ok: false` and an `error` string. Check the envelope and the operation's result even on SSH exit zero. A caller should bound stdout, reject malformed or mismatched replies and ignore any future extra response fields. A transport failure, timeout, missing reply or unreadable answer leaves the outcome unknown. Reconcile against the list and a live probe before retrying a write. Repeating a preview can extend it, repeating undo can reverse it, and repeating a signing request can place another order.
 

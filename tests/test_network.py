@@ -473,6 +473,24 @@ class Network(unittest.TestCase):
         for name in checked:
             self.assertNotIn(legacy, (root / name).read_text(), name)
 
+    def test_neutral_route_lock_name(self):
+        from pathlib import Path
+        import gateway
+        import wildcard
+
+        self.assertEqual(gateway.LOCK, Path('/run/ce-edge.lock'))
+        self.assertEqual(rpc.LOCK, Path('/run/ce-edge.lock'))
+        self.assertEqual(wildcard.LOCK, Path('/run/ce-edge.lock'))
+        root = Path(__file__).resolve().parents[1]
+        old_name = 'ce-preview-edge'
+        checked = [
+            'README.md', 'CONTRACT.md', 'gateway.py', 'certificates.py', 'health.py',
+            'rpc.py', 'expire.py', 'door.py', 'wildcard.py',
+            'ce-edge', 'ce-edge-rpc', 'ce-edge-wildcard', 'forced',
+        ]
+        for name in checked:
+            self.assertNotIn(old_name, (root / name).read_text(), name)
+
 
 class SignatureChecks(unittest.TestCase):
     def test_verify_and_subject_streams(self):

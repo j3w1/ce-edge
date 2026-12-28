@@ -25,7 +25,8 @@ ROUTES = STATE / 'routes.json'
 CONF = Path('/etc/nginx/conf.d')
 PENDING = STATE / 'release-state/pending.json'
 VERIFIED = STATE / 'release-state/verified.json'
-LOCK = Path('/run/ce-preview-edge.lock')
+LOCK = Path('/run/ce-edge.lock')
+OLD_LOCK = Path('/run/ce-preview-edge.lock')
 NAME = 'trial.example.test'
 KEEP = 'existing.example.test'
 TARGET = '127.0.0.1:20000'
@@ -257,6 +258,7 @@ def exercise_failures(before, *, disabled=False):
                 assert result.returncode == 77, (label, result.stderr)
                 # Drop volatile runtime state and reconstitute the timer from disk.
                 LOCK.unlink(missing_ok=True)
+                OLD_LOCK.unlink(missing_ok=True)
                 Path('/run/active').unlink(missing_ok=True)
                 if Path('/root/enabled').exists():
                     Path('/run/active').touch()
@@ -379,6 +381,7 @@ def last_gateway():
     stage(new)
     interrupt('switch-on', 'gateway write trial-rollback.json', 'stop')
     LOCK.unlink()
+    OLD_LOCK.unlink(missing_ok=True)
     Path('/run/active').unlink()
     undo(new, 'uninstalled', empty)
 
@@ -485,6 +488,19 @@ def wildcard_undo_guard():
     assert proc.returncode and zone in proc.stderr and 'ce-edge-wildcard revert' in proc.stderr, proc
     assert (state(), VERIFIED.read_bytes()) == saved and not PENDING.exists()
 
+    moved = ROOT / 'legacy-wildcard-moved'
+    legacy.rename(moved)
+    try:
+        refused_revert = subprocess.run(['/usr/local/bin/ce-edge-wildcard', 'revert', zone],
+                                        capture_output=True, text=True)
+        assert refused_revert.returncode == 1, refused_revert
+        assert json.loads(refused_revert.stdout) == {'ok': False, 'error': 'previous certificate target missing'}, refused_revert
+        assert (live / 'switched.json').exists()
+        assert os.readlink(cert_link) == str(current)
+        assert Path('/root/wildcard-enabled').exists() and Path('/run/wildcard-active').exists()
+    finally:
+        moved.rename(legacy)
+
     reverted = run('/usr/local/bin/ce-edge-wildcard', 'revert', zone, capture_output=True, text=True)
     assert json.loads(reverted.stdout)['ok'] is True, reverted.stdout
     assert not (live / 'switched.json').exists()
@@ -495,6 +511,74 @@ def wildcard_undo_guard():
     print('Undo refused while wildcard renewal was switched and succeeded after ce-edge-wildcard revert')
 
 
+def hold_lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    stream = os.fdopen(fd, 'r+b')
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        stream.close()
+        raise
+    return stream
+
+
+def legacy_lock_update():
+    gw = LIB / 'gateway.py'
+    orig_gw = gw.read_bytes()
+    old_gw = orig_gw.replace(b'/run/ce-edge.lock', b'/run/ce-preview-edge.lock')
+    assert b'/run/ce-preview-edge.lock' in old_gw
+    gw.write_bytes(old_gw)
+    try:
+        OLD_LOCK.unlink(missing_ok=True)
+        assert rpc('route.list')['routes'][0]['hostname'] == KEEP
+        assert OLD_LOCK.exists()
+
+        # Holding the old lock blocks installing the new release.
+        with hold_lock(OLD_LOCK):
+            script(new, 'install', fail=True)
+            assert not PENDING.exists()
+
+        # Staging and checking while old code is active keeps the old lock file intact.
+        stage(new)
+        assert OLD_LOCK.exists()
+
+        # Holding the old lock blocks switching on without dropping the checked receipt.
+        with hold_lock(OLD_LOCK):
+            script(new, 'switch-on', NAME, TARGET, fail=True)
+            assert PENDING.exists()
+
+        script(new, 'switch-on', NAME, TARGET)
+        assert not PENDING.exists() and VERIFIED.exists()
+        assert LOCK.exists() and not OLD_LOCK.exists()
+
+        # After the update, runtime operations use only the neutral lock name.
+        assert rpc('edge.health', hostname=KEEP)['tested'] is True
+        run(*PY, 'expire.py', cwd=new)
+        assert not OLD_LOCK.exists()
+
+        with hold_lock(LOCK):
+            busy = run(RPC, '--caller', 'team',
+                       input=json.dumps(dict(api_version='ce-edge/v1', op='route.list', params={})),
+                       text=True, capture_output=True)
+            assert json.loads(busy.stdout)['error'] == 'busy', busy.stdout
+            script(new, 'undo', fail=True)
+
+        with hold_lock(OLD_LOCK):
+            assert rpc('route.list')['routes'][0]['hostname'] == KEEP
+            script(new, 'undo', fail=True)
+
+        # Undo back to the old-lock gateway keeps OLD_LOCK and restores working old RPCs.
+        script(new, 'undo')
+        assert not VERIFIED.exists() and not PENDING.exists()
+        assert OLD_LOCK.exists()
+        assert rpc('edge.health', hostname=KEEP)['tested'] is True
+    finally:
+        gw.write_bytes(orig_gw)
+        if b'/run/ce-preview-edge.lock' not in orig_gw:
+            OLD_LOCK.unlink(missing_ok=True)
+    print('Update and undo serialized across old and new lock names, and no old lock file is used after update')
+
+
 empty = state()
 assert not LIB.exists()
 mask = os.umask(0o077)
@@ -503,6 +587,7 @@ try:
 finally:
     os.umask(mask)
 assert LIB.stat().st_mode & 0o7777 == 0o755
+assert LOCK.exists() and not OLD_LOCK.exists()
 wrapper = subprocess.run([LIB / 'forced', 'team'], user='nobody', group='nogroup', extra_groups=[],
                          cwd='/', env={'SSH_ORIGINAL_COMMAND': 'id'}, capture_output=True)
 assert wrapper.returncode == 1 and json.loads(wrapper.stdout)['error'] == 'forced command only'
@@ -533,6 +618,7 @@ assert not any((VERIFIED.exists(), PENDING.exists(), (LIB / 'VERSION').exists(),
 exercise_failures(hand)
 assert LIB.stat().st_mode & 0o7777 == 0o751
 print('Hand update and recovery at every switch step passed')
+legacy_lock_update()
 
 install(old)
 before = state()
@@ -552,6 +638,7 @@ for boundary in ('replace pending.json', 'durable pending.json', 'replace verifi
     interrupt('try', boundary)
     assert state() == before and not PENDING.exists() and not VERIFIED.exists()
 install(new)
+assert LOCK.exists() and not OLD_LOCK.exists()
 assert ROUTES.read_bytes() == original_routes
 assert rpc('route.list')['routes'][0]['expires_at'] == deadline
 assert rpc('edge.health', hostname=KEEP)['tested'] is True
