@@ -13,16 +13,34 @@ import gateway
 sys.argv = [step + '.py', *args]
 events = Path.cwd() / 'steps'
 steps = []
+expect_old_lock = step != 'rpc' and (release.active_uses_old_lock() or os.path.lexists(release.OLD_LOCK))
+verified_before_old = (step == 'try'
+                       and (rec := release.receipt(release.VERIFIED)) is not None
+                       and 'before' in rec
+                       and release.before_uses_old_lock(rec['before']))
+recovering = False
 
 
 def after(label):
-    with gateway.LOCK.open('rb') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass
+    global recovering
+    locks = [gateway.LOCK]
+    if step == 'rpc':
+        assert not release.OLD_LOCK.exists(), 'rpc used old lock at ' + label
+    else:
+        if expect_old_lock or (recovering and verified_before_old):
+            locks.append(release.OLD_LOCK)
         else:
-            raise AssertionError('route lock was dropped at ' + label)
+            assert not release.OLD_LOCK.exists(), 'neutral release created old lock at ' + label
+        if step in ('switch-on', 'try'):
+            locks.append(gateway.load_paths(gateway.read, gateway.CONFIG)['tls_lock'])
+    for path in locks:
+        with path.open('rb') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError(f'route lock {path} was dropped at {label}')
     steps.append(label)
     if label.startswith('fsync ') and len(steps) <= 2:
         steps.pop()
@@ -35,6 +53,7 @@ def after(label):
         print('Forced', mode, 'after', index, label, flush=True)
         if mode == 'stop':
             os._exit(77)
+        recovering = True
         raise RuntimeError('injected failure')
 
 

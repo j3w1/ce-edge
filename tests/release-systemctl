@@ -11,6 +11,18 @@ case "$*" in
   'disable gateway-wildcard.timer') rm -f /root/wildcard-enabled ;;
   'start gateway-wildcard.timer') touch /run/wildcard-active ;;
   'stop gateway-wildcard.timer') rm -f /run/wildcard-active ;;
+  'stop gateway-expire.service'|'stop gateway-wildcard.service')
+    unit=$2
+    if [[ -e "/run/$unit.pid" ]]; then
+      pid=$(cat "/run/$unit.pid")
+      rm -f "/run/$unit.pid" "/run/$unit.active"
+      kill -TERM "$pid" 2>/dev/null || true
+    elif [[ -e "/run/$unit.active" ]]; then
+      rm -f "/run/$unit.active"
+    elif [[ ! -e "/etc/systemd/system/$unit" ]]; then
+      echo "Failed to stop $unit: Unit $unit not loaded." >&2
+      exit 5
+    fi ;;
   'show -p LoadState,UnitFileState,ActiveState gateway-expire.timer')
     if [[ ! -e /etc/systemd/system/gateway-expire.timer ]]; then
       echo LoadState=not-found

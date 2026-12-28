@@ -548,21 +548,97 @@ def switch(zone, *, state=None, certs=None, config=None, route_lock=None, effect
         return {'mode': 'live', 'zone': name, 'certificate': cert_id, 'generation': gen_id}
 
 
+def _has_cert_pair(target):
+    try:
+        return target.is_dir() and all((target / f).is_file() for f in PAIR)
+    except OSError:
+        return False
+
+
+def _resolve_without(base, raw_path, forbidden, *, max_links=40):
+    if not raw_path:
+        return None
+    try:
+        current = base.resolve(strict=True)
+    except OSError:
+        return None
+    pending = list(Path(raw_path).parts)
+    if pending and pending[0].startswith('/'):
+        current = Path('/')
+        pending = pending[1:]
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            current = current.parent
+            continue
+        candidate = current / part
+        if candidate == forbidden:
+            return None
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            hops += 1
+            if hops > max_links:
+                return None
+            try:
+                link_target = os.readlink(candidate)
+            except OSError:
+                return None
+            if not link_target:
+                return None
+            target_parts = list(Path(link_target).parts)
+            if target_parts and target_parts[0].startswith('/'):
+                current = Path('/')
+                target_parts = target_parts[1:]
+            pending = target_parts + pending
+        else:
+            if pending and not stat.S_ISDIR(info.st_mode):
+                return None
+            current = candidate
+    return current
+
+
+def _valid_previous_target(cert_path, previous):
+    if previous is None:
+        return False
+    try:
+        forbidden = cert_path.parent.resolve(strict=True) / cert_path.name
+    except OSError:
+        return False
+    target_dir = _resolve_without(cert_path.parent, previous, forbidden)
+    if target_dir is None or not target_dir.is_dir():
+        return False
+    for fname in PAIR:
+        resolved = _resolve_without(target_dir, fname, forbidden)
+        if resolved is None or not resolved.is_file():
+            return False
+    return True
+
+
 def revert(zone, *, state=None, certs=None, config=None, route_lock=None, effects=None):
     cfg_dir, state_dir = config or CONFIG, state or STATE
     certs_dir, fx = certs or (cfg_dir / 'certs'), effects or Nginx()
     name, cert_id = preview_zone(_grants(cfg_dir), zone)
     switched = state_dir / 'wildcard' / name / 'live' / 'switched.json'
-    require((record := _read_switch(switched, name, cert_id)) is not None, 'zone not switched')
+    require(_read_switch(switched, name, cert_id) is not None, 'zone not switched')
     cert_path = certs_dir / cert_id
     with locked(route_lock or LOCK):
         require(read(state_dir / 'rollback.json', 4 << 20) is None, 'rollback pending')
+        require((record := _read_switch(switched, name, cert_id)) is not None, 'zone not switched')
+        previous = record['previous']
+        require(_valid_previous_target(cert_path, previous), 'previous certificate target missing')
         current_link = _read_link(cert_path)
         host = _active_host(state_dir, cert_id)
         others = [p for p in (state_dir / 'wildcard').glob('*/live/switched.json') if p != switched]
 
         def verify_fn():
-            if host and (cert_path / 'fullchain.pem').exists():
+            require(_has_cert_pair(cert_path), 'previous certificate target missing')
+            if host:
                 der, _ = certificates.openssl('x509', '-in', str(cert_path / 'fullchain.pem'), '-outform', 'DER')
                 fx.verify_served(host, der)
 
@@ -570,7 +646,7 @@ def revert(zone, *, state=None, certs=None, config=None, route_lock=None, effect
             atomic(switched, encode(record))
             _set_link(cert_path, current_link)
 
-        _transact(fx, lambda: _set_link(cert_path, record['previous']),
+        _transact(fx, lambda: _set_link(cert_path, previous),
                   rollback_revert,
                   verify_fn=verify_fn, timer=False if not others else None,
                   commit_fn=lambda: atomic(switched, None))

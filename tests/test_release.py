@@ -91,3 +91,202 @@ class Release(unittest.TestCase):
         for bad in ('../v0.1.0', '0.1.0\n', 'v0.1.0'):
             with self.assertRaises(ValueError):
                 release.build_archive(sha, bad, archive)
+
+    def test_release_holds_both_locks_and_cleans_old_lock(self):
+        import sys
+        import gateway
+
+        prev_bytecode = sys.dont_write_bytecode
+        prev_path = sys.path.copy()
+        try:
+            mod_spec = importlib.util.spec_from_file_location('gateway_release', 'scripts/release.py')
+            mod = importlib.util.module_from_spec(mod_spec)
+            mod_spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = prev_bytecode
+            sys.path[:] = prev_path
+
+        self.assertEqual(mod.LOCK, Path('/run/ce-edge.lock'))
+        self.assertEqual(mod.OLD_LOCK, Path('/run/ce-preview-edge.lock'))
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pkg = root / 'pkg'
+            pkg.mkdir()
+            for fname, body in (('VERSION', '0.1.4\n'), ('COMMIT', 'a' * 40 + '\n')):
+                p = pkg / fname
+                p.write_text(body)
+                p.chmod(0o644)
+            state = root / 'state'
+            work = state / 'release-state'
+            pending = work / 'pending.json'
+            verified = work / 'verified.json'
+            new_lock = root / 'ce-edge.lock'
+            old_lock = root / 'ce-preview-edge.lock'
+            tls_lock = root / 'tls.lock'
+            cfg_dir = root / 'etc'
+            cfg_dir.mkdir()
+            paths_file = cfg_dir / 'paths.json'
+            paths_file.write_text(json.dumps({'tls_lock': str(tls_lock)}))
+            paths_file.chmod(0o644)
+            gw_file = root / 'gateway.py'
+            stopped = []
+
+            def fake_run(args, **kwargs):
+                stopped.append(args)
+                if args == ('systemctl', 'stop', 'gateway-wildcard.service'):
+                    return subprocess.CompletedProcess(args, 5, b'', b'Failed to stop gateway-wildcard.service: Unit gateway-wildcard.service not loaded.\n')
+                return subprocess.CompletedProcess(args, 0, b'', b'')
+
+            class FakeOs:
+                def __getattr__(self, name):
+                    return getattr(os, name)
+
+                @staticmethod
+                def geteuid():
+                    return 0
+
+                @staticmethod
+                def chdir(_path):
+                    pass
+
+            with patch.object(mod, 'os', FakeOs()), \
+                    patch.object(mod, 'PACKAGE', pkg), \
+                    patch.object(mod, 'CONFIG', cfg_dir), \
+                    patch.object(mod, 'STATE', state), \
+                    patch.object(mod, 'WORK', work), \
+                    patch.object(mod, 'PENDING', pending), \
+                    patch.object(mod, 'VERIFIED', verified), \
+                    patch.object(mod, 'LOCK', new_lock), \
+                    patch.object(mod, 'OLD_LOCK', old_lock), \
+                    patch.object(mod, 'FILES', {'gateway.py': gw_file}), \
+                    patch.object(mod, 'load_paths', side_effect=lambda r, c: {'tls_lock': tls_lock} if (c / 'paths.json').exists() else (_ for _ in ()).throw(gateway.Refused('missing'))), \
+                    patch.object(mod, 'sync'), \
+                    patch.object(mod, 'version', return_value='uninstalled'), \
+                    patch.object(mod.subprocess, 'run', side_effect=fake_run), \
+                    patch('builtins.print'):
+                # Neutral-only undo (no old gateway, no old_lock on disk) never creates old_lock.
+                self.assertFalse(old_lock.exists())
+                mod.main('undo')
+                self.assertFalse(old_lock.exists())
+                self.assertTrue(new_lock.exists())
+                self.assertEqual(stopped, [])
+
+                # Holding tls_lock, old_lock (when present), or new_lock refuses release work.
+                with gateway.locked(tls_lock):
+                    with self.assertRaises(BlockingIOError):
+                        mod.main('undo')
+                self.assertEqual(stopped, [])
+
+                with gateway.locked(old_lock):
+                    with self.assertRaises(BlockingIOError):
+                        mod.main('undo')
+                self.assertTrue(old_lock.exists())
+                self.assertEqual(stopped, [])
+
+                with gateway.locked(new_lock):
+                    with self.assertRaises(BlockingIOError):
+                        mod.main('undo')
+                self.assertTrue(old_lock.exists())
+                self.assertEqual(stopped, [])
+
+                # While the active gateway still uses the old lock name, keep old_lock in place.
+                gw_file.write_text(f"LOCK = Path('{old_lock}')\n")
+                gw_file.chmod(0o644)
+                self.assertTrue(mod.active_uses_old_lock())
+                mod.main('undo')
+                self.assertTrue(old_lock.exists())
+
+                # A real systemctl failure (not exit 5 / not loaded) fails closed; exit 5/not loaded is tolerated.
+                mod.stop_services()
+                self.assertEqual(stopped, [
+                    ('systemctl', 'stop', 'gateway-expire.service'),
+                    ('systemctl', 'stop', 'gateway-wildcard.service'),
+                ])
+                with patch.object(mod.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        ('systemctl', 'stop', 'gateway-expire.service'), 1, b'', b'Access denied\n')), \
+                        self.assertRaises(subprocess.CalledProcessError):
+                    mod.stop_services()
+
+                # An untrusted active gateway.py fails closed and keeps old_lock.
+                gw_file.chmod(0o666)
+                self.assertTrue(mod.active_uses_old_lock())
+                mod.main('undo')
+                self.assertTrue(old_lock.exists())
+
+                # While a pending update receipt exists, keep old_lock until settled.
+                # Include RETIRED_LOCKS with old_lock in neutral gateway.py to verify only LOCK= counts.
+                gw_file.write_text(f"LOCK = Path('{new_lock}')\nRETIRED_LOCKS = frozenset({{'{old_lock}'}})\n")
+                gw_file.chmod(0o644)
+                self.assertFalse(mod.active_uses_old_lock())
+                work.mkdir(parents=True, exist_ok=True)
+                pending.write_text(json.dumps({'id': ['0.1.3', 'b' * 40]}))
+                pending.chmod(0o644)
+                with self.assertRaisesRegex(gateway.Refused, 'another release pending'):
+                    mod.main('undo')
+                self.assertTrue(old_lock.exists())
+                pending.unlink()
+
+                # Once active gateway uses the new lock and no pending receipt remains, stray old_lock is removed.
+                mod.main('undo')
+                self.assertFalse(old_lock.exists())
+                self.assertTrue(new_lock.exists())
+                self.assertTrue(tls_lock.exists())
+
+                # Missing paths.json allows nonmutating install without stopping services,
+                # but refuses live undo (with 'before') before restoring or stopping services.
+                stopped.clear()
+                paths_file.unlink()
+                with patch.object(mod, 'staged', return_value={'gateway.py': [0o644, 'x']}):
+                    mod.main('install')
+                self.assertTrue(pending.exists())
+                self.assertEqual(stopped, [])
+                self.assertFalse(old_lock.exists())
+                pending.unlink()
+
+                verified.write_text(json.dumps({'id': ['0.1.4', 'a' * 40], 'before': {'files': {'gateway.py': None}}}))
+                verified.chmod(0o644)
+                with patch.object(mod, 'restore') as mock_restore, \
+                        self.assertRaisesRegex(gateway.Refused, 'missing'):
+                    mod.main('undo')
+                mock_restore.assert_not_called()
+                self.assertEqual(stopped, [])
+                verified.unlink()
+
+            # write_files() gates rpc.py first, drains active RPCs, writes gateway.py, and writes rpc.py last.
+            events = []
+            dst = root / 'lib'
+            dst.mkdir()
+            rpc_dst = dst / 'rpc.py'
+            gw_dst = dst / 'gateway.py'
+            rpc_dst.write_text('old rpc\n')
+            gw_dst.write_text('old gw\n')
+            real_replace = os.replace
+
+            def trace_replace(src, target):
+                events.append('replace:' + Path(target).name)
+                return real_replace(src, target)
+
+            def trace_drain(stat_pair):
+                events.append(('drain', not rpc_dst.exists(), gw_dst.read_text().strip()))
+
+            with patch.object(mod, 'FILES', {'gateway.py': gw_dst, 'rpc.py': rpc_dst, 'ce-edge-rpc': root / 'bin-rpc'}), \
+                    patch.object(mod, 'drain_rpcs', side_effect=trace_drain), \
+                    patch.object(mod, 'sync'), \
+                    patch.object(mod.os, 'replace', side_effect=trace_replace):
+                mod.write_files({'gateway.py': [0o644, 'new gw\n'], 'rpc.py': [0o644, 'new rpc\n'], 'ce-edge-rpc': None})
+            self.assertEqual(events, [
+                ('drain', True, 'old gw'),
+                'replace:gateway.py',
+                'replace:rpc.py',
+            ])
+
+            # Even when rpc.py is already absent (retry after an interrupted retire_rpc),
+            # retire_rpc() still drains active RPC processes before republishing files.
+            rpc_dst.unlink()
+            events.clear()
+            with patch.object(mod, 'FILES', {'gateway.py': gw_dst, 'rpc.py': rpc_dst, 'ce-edge-rpc': root / 'bin-rpc'}), \
+                    patch.object(mod, 'drain_rpcs', side_effect=lambda st: events.append(('drain', st))), \
+                    patch.object(mod, 'sync'):
+                mod.retire_rpc()
+            self.assertEqual(events, [('drain', None)])

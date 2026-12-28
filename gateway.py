@@ -17,7 +17,8 @@ SCHEMA = 'ce-edge-routes/v1'
 NAME_LIMIT = 256
 CONFIG = Path('/etc/ce-edge')
 STATE = Path('/var/lib/ce-edge')
-LOCK = Path('/run/ce-preview-edge.lock')
+LOCK = Path('/run/ce-edge.lock')
+RETIRED_LOCKS = frozenset({'/run/ce-preview-edge.lock'})
 PATHS_FILE = '/etc/ce-edge/paths.json'
 PATH_KEYS = frozenset({'tls_lock', 'wildcard_certificate', 'renewal_timer'})
 KINDS = {'route.preview.set': 'preview', 'route.site.set': 'site', 'route.private.set': 'private'}
@@ -101,6 +102,8 @@ def load_paths(reader=read, config=CONFIG):
     require(isinstance(lock, str) and len(lock) <= 256 and '..' not in lock and
             re.fullmatch(r'/run/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*\.lock', lock),
             f'{PATHS_FILE}: invalid tls_lock')
+    require(lock != str(LOCK) and lock not in RETIRED_LOCKS,
+            f'{PATHS_FILE}: tls_lock cannot use reserved route lock {lock}')
     wildcard = doc.get('wildcard_certificate')
     if wildcard is not None:
         require(isinstance(wildcard, str) and len(wildcard) <= 256 and '..' not in wildcard and

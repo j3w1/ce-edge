@@ -603,6 +603,22 @@ http {{
         self.assertEqual(served_der(demo), renewed_der)
         self.assertEqual(health.end_date(certs_dir / cert_id / 'fullchain.pem', demo), renewed_end)
 
+        # Revert with a missing previous target refuses and leaves live nginx and timer untouched.
+        wc_nginx.events.clear()
+        moved_legacy = self.root / 'legacy-missing'
+        legacy_dir.rename(moved_legacy)
+        try:
+            with self.assertRaisesRegex(gateway.Refused, 'previous certificate target missing'):
+                wildcard.revert(zone, state=state_dir, certs=certs_dir, config=config_dir,
+                                route_lock=route_lock, effects=wc_nginx)
+            self.assertEqual(wc_nginx.events, [])
+            self.assertTrue(wc_nginx.timer_enabled)
+            self.assertEqual(served_der(demo), renewed_der)
+            self.assertTrue(wildcard.is_active_zone(zone, cert_id, state=state_dir, certs=certs_dir))
+            self.assertTrue((state_dir / 'wildcard' / zone / 'live' / 'switched.json').exists())
+        finally:
+            moved_legacy.rename(legacy_dir)
+
         # Revert restores the prior symlink, reloads nginx back to the old cert, disables timer, and health follows.
         wc_nginx.events.clear()
         reverted = wildcard.revert(zone, state=state_dir, certs=certs_dir, config=config_dir,
