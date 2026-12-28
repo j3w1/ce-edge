@@ -1,4 +1,5 @@
 """Root-only gateway update. Run from a trusted, verified package."""
+import contextlib
 import hashlib
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ OLD_LOCK = Path('/run/ce-preview-edge.lock')
 LIB = Path('/usr/local/lib/ce-edge')
 UNITS = Path('/etc/systemd/system')
 TIMER = 'gateway-expire.timer'
+SERVICES = ('gateway-expire.service', 'gateway-wildcard.service')
 CONF = Path('/etc/nginx/conf.d/70-gateway.conf')
 ROUTES = STATE / 'routes.json'
 EMPTY = encode(dict(schema=SCHEMA, routes={}, previous={}))
@@ -59,6 +61,15 @@ def timer():
 def set_timer(enabled, active):
     run('systemctl', 'enable' if enabled else 'disable', TIMER)
     run('systemctl', 'start' if active else 'stop', TIMER)
+
+
+def stop_services():
+    for unit in SERVICES:
+        proc = subprocess.run(('systemctl', 'stop', unit), input=b'', capture_output=True, timeout=30,
+                              env={'PATH': '/usr/bin:/usr/sbin', 'LANG': 'C'})
+        if proc.returncode == 0 or (proc.returncode == 5 and b'not loaded' in proc.stderr.lower()):
+            continue
+        raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
 
 
 def snapshot():
@@ -199,6 +210,7 @@ def restore(record, receipt):
             set_timer(False, False)
         write_files(before['files'], before.get('groups'))
         run('systemctl', 'daemon-reload')
+        stop_services()
         if FILES[TIMER].exists():
             set_timer(*before['timer'])
         reload_restored(record)
@@ -255,6 +267,7 @@ def verify(record, name, target):
     require(hashlib.sha256(read(ROUTES)).hexdigest() == record['before']['routes'], 'route list changed')
     require(foreign() == record['before']['sites'], 'site files changed')
     require(version() == record['new']['VERSION'][1].strip(), 'wrong installed version')
+    stop_services()
     # Keep the pending snapshot (including the previous receipt) until the
     # replacement and its directory entry are durable. Never chain snapshots.
     atomic(VERIFIED, encode({k: v for k, v in record.items() if k not in ('prior', 'trial_name')}))
@@ -278,6 +291,20 @@ def receipt(path):
     return read_json(data) if data else None
 
 
+@contextlib.contextmanager
+def tls_locked():
+    try:
+        path = load_paths(read, CONFIG)['tls_lock']
+    except Refused:
+        yield None
+        return
+    if path in (LOCK, OLD_LOCK):
+        yield None
+        return
+    with locked(path) as fd:
+        yield fd
+
+
 def active_uses_old_lock():
     try:
         data = read(FILES['gateway.py'])
@@ -289,7 +316,7 @@ def active_uses_old_lock():
 def main(step):
     require(os.geteuid() == 0, 'root required')
     os.chdir(PACKAGE)
-    with locked(LOCK), locked(OLD_LOCK):
+    with tls_locked(), locked(LOCK), locked(OLD_LOCK):
         try:
             STATE.mkdir(mode=0o700, exist_ok=True)
             sync(STATE.parent)
@@ -303,7 +330,10 @@ def main(step):
                 current = pending or receipt(VERIFIED)
                 if current and current['id'] == identity:
                     restore(current, PENDING if pending else VERIFIED)
+                    if 'before' not in current:
+                        stop_services()
                 else:
+                    stop_services()
                     print('After undo:', version())
                 return
             verified = receipt(VERIFIED)
@@ -312,6 +342,7 @@ def main(step):
                 require(not verified or verified['id'] != identity, 'already installed')
                 try:
                     atomic(PENDING, encode(dict(id=identity, new=staged(), checked=False)))
+                    stop_services()
                 except BaseException:
                     atomic(PENDING, None)
                     raise

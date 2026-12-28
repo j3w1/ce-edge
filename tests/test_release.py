@@ -123,7 +123,20 @@ class Release(unittest.TestCase):
             verified = work / 'verified.json'
             new_lock = root / 'ce-edge.lock'
             old_lock = root / 'ce-preview-edge.lock'
+            tls_lock = root / 'tls.lock'
+            cfg_dir = root / 'etc'
+            cfg_dir.mkdir()
+            paths_file = cfg_dir / 'paths.json'
+            paths_file.write_text(json.dumps({'tls_lock': str(tls_lock)}))
+            paths_file.chmod(0o644)
             gw_file = root / 'gateway.py'
+            stopped = []
+
+            def fake_run(args, **kwargs):
+                stopped.append(args)
+                if args == ('systemctl', 'stop', 'gateway-wildcard.service'):
+                    return subprocess.CompletedProcess(args, 5, b'', b'Failed to stop gateway-wildcard.service: Unit gateway-wildcard.service not loaded.\n')
+                return subprocess.CompletedProcess(args, 0, b'', b'')
 
             class FakeOs:
                 def __getattr__(self, name):
@@ -139,6 +152,7 @@ class Release(unittest.TestCase):
 
             with patch.object(mod, 'os', FakeOs()), \
                     patch.object(mod, 'PACKAGE', pkg), \
+                    patch.object(mod, 'CONFIG', cfg_dir), \
                     patch.object(mod, 'STATE', state), \
                     patch.object(mod, 'WORK', work), \
                     patch.object(mod, 'PENDING', pending), \
@@ -146,26 +160,45 @@ class Release(unittest.TestCase):
                     patch.object(mod, 'LOCK', new_lock), \
                     patch.object(mod, 'OLD_LOCK', old_lock), \
                     patch.object(mod, 'FILES', {'gateway.py': gw_file}), \
+                    patch.object(mod, 'load_paths', side_effect=lambda r, c: {'tls_lock': tls_lock} if (c / 'paths.json').exists() else (_ for _ in ()).throw(gateway.Refused('missing'))), \
                     patch.object(mod, 'sync'), \
                     patch.object(mod, 'version', return_value='uninstalled'), \
+                    patch.object(mod.subprocess, 'run', side_effect=fake_run), \
                     patch('builtins.print'):
-                # Holding either lock refuses release work and leaves the old lock file intact.
+                # Holding tls_lock, old_lock, or new_lock refuses release work and leaves old_lock intact.
+                with gateway.locked(tls_lock):
+                    with self.assertRaises(BlockingIOError):
+                        mod.main('undo')
+                self.assertEqual(stopped, [])
+
                 with gateway.locked(old_lock):
                     with self.assertRaises(BlockingIOError):
                         mod.main('undo')
                 self.assertTrue(old_lock.exists())
+                self.assertEqual(stopped, [])
 
                 with gateway.locked(new_lock):
                     with self.assertRaises(BlockingIOError):
                         mod.main('undo')
                 self.assertTrue(old_lock.exists())
+                self.assertEqual(stopped, [])
 
-                # While the active gateway still uses the old lock name, keep old_lock in place.
+                # While the active gateway still uses the old lock name, keep old_lock and stop services.
                 gw_file.write_text(f"LOCK = Path('{old_lock}')\n")
                 gw_file.chmod(0o644)
                 self.assertTrue(mod.active_uses_old_lock())
                 mod.main('undo')
                 self.assertTrue(old_lock.exists())
+                self.assertEqual(stopped, [
+                    ('systemctl', 'stop', 'gateway-expire.service'),
+                    ('systemctl', 'stop', 'gateway-wildcard.service'),
+                ])
+
+                # A real systemctl failure (not exit 5 / not loaded) fails closed.
+                with patch.object(mod.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        ('systemctl', 'stop', 'gateway-expire.service'), 1, b'', b'Access denied\n')), \
+                        self.assertRaises(subprocess.CalledProcessError):
+                    mod.stop_services()
 
                 # An untrusted active gateway.py fails closed and keeps old_lock.
                 gw_file.chmod(0o666)
@@ -186,6 +219,12 @@ class Release(unittest.TestCase):
                 pending.unlink()
 
                 # Once active gateway uses the new lock and no pending receipt remains, old_lock is removed.
+                stopped.clear()
                 mod.main('undo')
                 self.assertFalse(old_lock.exists())
                 self.assertTrue(new_lock.exists())
+                self.assertTrue(tls_lock.exists())
+                self.assertEqual(stopped, [
+                    ('systemctl', 'stop', 'gateway-expire.service'),
+                    ('systemctl', 'stop', 'gateway-wildcard.service'),
+                ])

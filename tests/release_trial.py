@@ -27,6 +27,7 @@ PENDING = STATE / 'release-state/pending.json'
 VERIFIED = STATE / 'release-state/verified.json'
 LOCK = Path('/run/ce-edge.lock')
 OLD_LOCK = Path('/run/ce-preview-edge.lock')
+TLS_LOCK = Path('/run/trial-tls.lock')
 NAME = 'trial.example.test'
 KEEP = 'existing.example.test'
 TARGET = '127.0.0.1:20000'
@@ -242,7 +243,8 @@ def exercise_failures(before, *, disabled=False):
     reload = ['nginx -t', 'systemctl reload nginx', 'systemctl is-active --quiet nginx']
     activation = ['systemctl daemon-reload', 'systemctl enable ' + TIMER, 'systemctl start ' + TIMER]
     commands = [s for s in steps if s.startswith(('systemctl ', 'nginx '))]
-    assert commands == ['nginx -t', show, *activation, *reload, *reload, *reload, show], commands
+    stop = ['systemctl stop gateway-expire.service', 'systemctl stop gateway-wildcard.service']
+    assert commands == ['nginx -t', show, *activation, *reload, *reload, *reload, show, *stop], commands
     first_reload = steps.index('systemctl reload nginx')
     assert steps.index('systemctl start ' + TIMER) < first_reload < steps.index('replace trial.json')
     print('Initially disabled and inactive:', disabled, 'Traced commands:', commands)
@@ -259,6 +261,7 @@ def exercise_failures(before, *, disabled=False):
                 # Drop volatile runtime state and reconstitute the timer from disk.
                 LOCK.unlink(missing_ok=True)
                 OLD_LOCK.unlink(missing_ok=True)
+                TLS_LOCK.unlink(missing_ok=True)
                 Path('/run/active').unlink(missing_ok=True)
                 if Path('/root/enabled').exists():
                     Path('/run/active').touch()
@@ -382,6 +385,7 @@ def last_gateway():
     interrupt('switch-on', 'gateway write trial-rollback.json', 'stop')
     LOCK.unlink()
     OLD_LOCK.unlink(missing_ok=True)
+    TLS_LOCK.unlink(missing_ok=True)
     Path('/run/active').unlink()
     undo(new, 'uninstalled', empty)
 
@@ -522,38 +526,87 @@ def hold_lock(path):
     return stream
 
 
+def spawn_stale_services():
+    procs = {}
+    for unit in ('gateway-expire.service', 'gateway-wildcard.service'):
+        proc = subprocess.Popen([*PY, '-c', 'import signal; signal.pause()'])
+        Path(f'/run/{unit}.pid').write_text(f'{proc.pid}\n')
+        Path(f'/run/{unit}.active').touch()
+        procs[unit] = proc
+    return procs
+
+
+def assert_services_stopped(procs):
+    for unit, proc in procs.items():
+        proc.wait(timeout=5)
+        assert not Path(f'/run/{unit}.pid').exists(), unit
+        assert not Path(f'/run/{unit}.active').exists(), unit
+
+
+def cleanup_services(procs):
+    for unit, proc in procs.items():
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+        Path(f'/run/{unit}.pid').unlink(missing_ok=True)
+        Path(f'/run/{unit}.active').unlink(missing_ok=True)
+
+
 def legacy_lock_update():
     gw = LIB / 'gateway.py'
     orig_gw = gw.read_bytes()
     old_gw = orig_gw.replace(b'/run/ce-edge.lock', b'/run/ce-preview-edge.lock')
     assert b'/run/ce-preview-edge.lock' in old_gw
     gw.write_bytes(old_gw)
+    stale = {}
     try:
         OLD_LOCK.unlink(missing_ok=True)
         assert rpc('route.list')['routes'][0]['hostname'] == KEEP
         assert OLD_LOCK.exists()
 
-        # Holding the old lock blocks installing the new release.
+        # Holding the old lock or tls_lock blocks installing the new release.
         with hold_lock(OLD_LOCK):
             script(new, 'install', fail=True)
             assert not PENDING.exists()
+        with hold_lock(TLS_LOCK):
+            script(new, 'install', fail=True)
+            assert not PENDING.exists()
 
-        # Staging and checking while old code is active keeps the old lock file intact.
+        # Staging stops stale services while keeping OLD_LOCK intact while old code is active.
+        stale = spawn_stale_services()
         stage(new)
+        assert_services_stopped(stale)
+        stale = {}
         assert OLD_LOCK.exists()
 
-        # Holding the old lock blocks switching on without dropping the checked receipt.
+        # Holding the old lock or tls_lock blocks switching on without dropping the checked receipt.
         with hold_lock(OLD_LOCK):
             script(new, 'switch-on', NAME, TARGET, fail=True)
             assert PENDING.exists()
+        with hold_lock(TLS_LOCK):
+            script(new, 'switch-on', NAME, TARGET, fail=True)
+            assert PENDING.exists()
 
+        # switch-on succeeds while holding tls_lock and stops stale services before removing OLD_LOCK.
+        stale = spawn_stale_services()
         script(new, 'switch-on', NAME, TARGET)
+        assert_services_stopped(stale)
+        stale = {}
         assert not PENDING.exists() and VERIFIED.exists()
         assert LOCK.exists() and not OLD_LOCK.exists()
 
         # After the update, runtime operations use only the neutral lock name.
         assert rpc('edge.health', hostname=KEEP)['tested'] is True
         run(*PY, 'expire.py', cwd=new)
+        assert not OLD_LOCK.exists()
+
+        # Repeat trial is blocked by tls_lock, succeeds while holding tls_lock itself, and stops stale services.
+        with hold_lock(TLS_LOCK):
+            script(new, 'try', NAME, TARGET, fail=True)
+        stale = spawn_stale_services()
+        script(new, 'try', NAME, TARGET)
+        assert_services_stopped(stale)
+        stale = {}
         assert not OLD_LOCK.exists()
 
         with hold_lock(LOCK):
@@ -567,16 +620,23 @@ def legacy_lock_update():
             assert rpc('route.list')['routes'][0]['hostname'] == KEEP
             script(new, 'undo', fail=True)
 
-        # Undo back to the old-lock gateway keeps OLD_LOCK and restores working old RPCs.
+        with hold_lock(TLS_LOCK):
+            script(new, 'undo', fail=True)
+
+        # Undo back to the old-lock gateway stops stale services, keeps OLD_LOCK, and restores working old RPCs.
+        stale = spawn_stale_services()
         script(new, 'undo')
+        assert_services_stopped(stale)
+        stale = {}
         assert not VERIFIED.exists() and not PENDING.exists()
         assert OLD_LOCK.exists()
         assert rpc('edge.health', hostname=KEEP)['tested'] is True
     finally:
+        cleanup_services(stale)
         gw.write_bytes(orig_gw)
         if b'/run/ce-preview-edge.lock' not in orig_gw:
             OLD_LOCK.unlink(missing_ok=True)
-    print('Update and undo serialized across old and new lock names, and no old lock file is used after update')
+    print('Update and undo serialized across route and TLS locks, stopped stale services, and retired the old lock')
 
 
 empty = state()

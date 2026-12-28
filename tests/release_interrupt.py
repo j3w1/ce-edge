@@ -16,9 +16,11 @@ steps = []
 
 
 def after(label):
-    locks = (gateway.LOCK,) if step == 'rpc' else (gateway.LOCK, release.OLD_LOCK)
+    locks = [gateway.LOCK] if step == 'rpc' else [gateway.LOCK, release.OLD_LOCK]
     if step == 'rpc':
         assert not release.OLD_LOCK.exists(), 'rpc used old lock at ' + label
+    elif step in ('switch-on', 'try'):
+        locks.append(gateway.load_paths(gateway.read, gateway.CONFIG)['tls_lock'])
     for path in locks:
         with path.open('rb') as lock:
             try:
