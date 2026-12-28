@@ -102,6 +102,7 @@ def _ancestors():
 def _active_rpcs(old_rpc_stat):
     skip = _ancestors()
     rpc_bin = str(FILES['ce-edge-rpc']).encode()
+    rpc_paths = {str(FILES['rpc.py']), str(FILES['rpc.py']) + ' (deleted)'}
     found = []
     try:
         entries = list(Path('/proc').iterdir())
@@ -125,16 +126,20 @@ def _active_rpcs(old_rpc_stat):
             cmdline[0] == rpc_bin or
             (os.path.basename(cmdline[0]).startswith(b'python') and rpc_bin in cmdline[1:])
         ))
-        if not matched and old_rpc_stat is not None:
+        if not matched:
             try:
                 for fd_link in (entry / 'fd').iterdir():
                     try:
-                        info = fd_link.stat()
+                        if old_rpc_stat is not None:
+                            info = fd_link.stat()
+                            if (info.st_dev, info.st_ino) == old_rpc_stat:
+                                matched = True
+                                break
+                        if os.readlink(fd_link) in rpc_paths:
+                            matched = True
+                            break
                     except OSError:
                         continue
-                    if (info.st_dev, info.st_ino) == old_rpc_stat:
-                        matched = True
-                        break
             except OSError:
                 pass
         if matched:
@@ -178,10 +183,12 @@ def drain_rpcs(old_rpc_stat, timeout=5.0):
 
 
 def retire_rpc():
+    old_rpc_stat = None
     if FILES['rpc.py'].exists():
         info = FILES['rpc.py'].stat()
+        old_rpc_stat = (info.st_dev, info.st_ino)
         atomic(FILES['rpc.py'], None)
-        drain_rpcs((info.st_dev, info.st_ino))
+    drain_rpcs(old_rpc_stat)
 
 
 def write_files(files, gids=None):

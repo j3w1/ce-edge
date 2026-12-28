@@ -280,3 +280,13 @@ class Release(unittest.TestCase):
                 'replace:gateway.py',
                 'replace:rpc.py',
             ])
+
+            # Even when rpc.py is already absent (retry after an interrupted retire_rpc),
+            # retire_rpc() still drains active RPC processes before republishing files.
+            rpc_dst.unlink()
+            events.clear()
+            with patch.object(mod, 'FILES', {'gateway.py': gw_dst, 'rpc.py': rpc_dst, 'ce-edge-rpc': root / 'bin-rpc'}), \
+                    patch.object(mod, 'drain_rpcs', side_effect=lambda st: events.append(('drain', st))), \
+                    patch.object(mod, 'sync'):
+                mod.retire_rpc()
+            self.assertEqual(events, [('drain', None)])

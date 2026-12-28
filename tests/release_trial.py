@@ -712,6 +712,17 @@ def legacy_lock_update():
         stale = {}
         assert not OLD_LOCK.exists()
 
+        # Interrupted try when VERIFIED['before'] is an old-lock gateway: OLD_LOCK stays absent during
+        # the neutral trial, then is acquired and held during legacy recovery back to old_gw.
+        interrupt('try', 'replace pending.json')
+        assert not VERIFIED.exists() and not PENDING.exists()
+        assert OLD_LOCK.exists()
+        assert rpc('edge.health', hostname=KEEP)['tested'] is True
+
+        # Re-update from old_gw to test lock contention on undo and waiting RPC drain across undo.
+        install(new)
+        assert LOCK.exists() and not OLD_LOCK.exists()
+
         with hold_lock(LOCK):
             busy = run(RPC, '--caller', 'team',
                        input=json.dumps(dict(api_version='ce-edge/v1', op='route.list', params={})),

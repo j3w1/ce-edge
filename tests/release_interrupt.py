@@ -14,14 +14,20 @@ sys.argv = [step + '.py', *args]
 events = Path.cwd() / 'steps'
 steps = []
 expect_old_lock = step != 'rpc' and (release.active_uses_old_lock() or os.path.lexists(release.OLD_LOCK))
+verified_before_old = (step == 'try'
+                       and (rec := release.receipt(release.VERIFIED)) is not None
+                       and 'before' in rec
+                       and release.before_uses_old_lock(rec['before']))
+recovering = False
 
 
 def after(label):
+    global recovering
     locks = [gateway.LOCK]
     if step == 'rpc':
         assert not release.OLD_LOCK.exists(), 'rpc used old lock at ' + label
     else:
-        if expect_old_lock:
+        if expect_old_lock or (recovering and verified_before_old):
             locks.append(release.OLD_LOCK)
         else:
             assert not release.OLD_LOCK.exists(), 'neutral release created old lock at ' + label
@@ -47,6 +53,7 @@ def after(label):
         print('Forced', mode, 'after', index, label, flush=True)
         if mode == 'stop':
             os._exit(77)
+        recovering = True
         raise RuntimeError('injected failure')
 
 
