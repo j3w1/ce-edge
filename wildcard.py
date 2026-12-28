@@ -555,6 +555,71 @@ def _has_cert_pair(target):
         return False
 
 
+def _resolve_without(base, raw_path, forbidden, *, max_links=40):
+    if not raw_path:
+        return None
+    try:
+        current = base.resolve(strict=True)
+    except OSError:
+        return None
+    pending = list(Path(raw_path).parts)
+    if pending and pending[0].startswith('/'):
+        current = Path('/')
+        pending = pending[1:]
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            current = current.parent
+            continue
+        candidate = current / part
+        if candidate == forbidden:
+            return None
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            hops += 1
+            if hops > max_links:
+                return None
+            try:
+                link_target = os.readlink(candidate)
+            except OSError:
+                return None
+            if not link_target:
+                return None
+            target_parts = list(Path(link_target).parts)
+            if target_parts and target_parts[0].startswith('/'):
+                current = Path('/')
+                target_parts = target_parts[1:]
+            pending = target_parts + pending
+        else:
+            if pending and not stat.S_ISDIR(info.st_mode):
+                return None
+            current = candidate
+    return current
+
+
+def _valid_previous_target(cert_path, previous):
+    if previous is None:
+        return False
+    try:
+        forbidden = cert_path.parent.resolve(strict=True) / cert_path.name
+    except OSError:
+        return False
+    target_dir = _resolve_without(cert_path.parent, previous, forbidden)
+    if target_dir is None or not target_dir.is_dir():
+        return False
+    for fname in PAIR:
+        resolved = _resolve_without(target_dir, fname, forbidden)
+        if resolved is None or not resolved.is_file():
+            return False
+    return True
+
+
 def revert(zone, *, state=None, certs=None, config=None, route_lock=None, effects=None):
     cfg_dir, state_dir = config or CONFIG, state or STATE
     certs_dir, fx = certs or (cfg_dir / 'certs'), effects or Nginx()
@@ -566,19 +631,14 @@ def revert(zone, *, state=None, certs=None, config=None, route_lock=None, effect
         require(read(state_dir / 'rollback.json', 4 << 20) is None, 'rollback pending')
         require((record := _read_switch(switched, name, cert_id)) is not None, 'zone not switched')
         previous = record['previous']
-        target = None if previous is None else cert_path.parent / previous
-        require(previous is not None
-                and os.path.normpath(os.path.join(str(cert_path.parent), previous)) != os.path.normpath(str(cert_path))
-                and not _points_to(target, cert_path)
-                and _has_cert_pair(target),
-                'previous certificate target missing')
+        require(_valid_previous_target(cert_path, previous), 'previous certificate target missing')
         current_link = _read_link(cert_path)
         host = _active_host(state_dir, cert_id)
         others = [p for p in (state_dir / 'wildcard').glob('*/live/switched.json') if p != switched]
 
         def verify_fn():
+            require(_has_cert_pair(cert_path), 'previous certificate target missing')
             if host:
-                require((cert_path / 'fullchain.pem').is_file(), 'previous certificate target missing')
                 der, _ = certificates.openssl('x509', '-in', str(cert_path / 'fullchain.pem'), '-outform', 'DER')
                 fx.verify_served(host, der)
 

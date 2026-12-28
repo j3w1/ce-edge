@@ -13,14 +13,20 @@ import gateway
 sys.argv = [step + '.py', *args]
 events = Path.cwd() / 'steps'
 steps = []
+expect_old_lock = step != 'rpc' and (release.active_uses_old_lock() or os.path.lexists(release.OLD_LOCK))
 
 
 def after(label):
-    locks = [gateway.LOCK] if step == 'rpc' else [gateway.LOCK, release.OLD_LOCK]
+    locks = [gateway.LOCK]
     if step == 'rpc':
         assert not release.OLD_LOCK.exists(), 'rpc used old lock at ' + label
-    elif step in ('switch-on', 'try'):
-        locks.append(gateway.load_paths(gateway.read, gateway.CONFIG)['tls_lock'])
+    else:
+        if expect_old_lock:
+            locks.append(release.OLD_LOCK)
+        else:
+            assert not release.OLD_LOCK.exists(), 'neutral release created old lock at ' + label
+        if step in ('switch-on', 'try'):
+            locks.append(gateway.load_paths(gateway.read, gateway.CONFIG)['tls_lock'])
     for path in locks:
         with path.open('rb') as lock:
             try:

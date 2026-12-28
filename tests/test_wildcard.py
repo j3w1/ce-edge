@@ -581,7 +581,8 @@ class WildcardTests(unittest.TestCase):
             moved.rename(self.legacy)
             (self.state / 'routes.json').unlink(missing_ok=True)
 
-        # 2. Directory exists but fullchain.pem or privkey.pem is missing or a broken symlink.
+        # 2. Directory exists but fullchain.pem or privkey.pem is missing, a broken symlink,
+        # or indirectly depends on certs/<id> (which would self-reference after revert).
         for missing in ('fullchain.pem', 'privkey.pem'):
             src = self.legacy / missing
             bak = self.root / (missing + '.bak')
@@ -591,28 +592,57 @@ class WildcardTests(unittest.TestCase):
                 os.symlink(str(self.root / 'nowhere.pem'), src)
                 assert_refused('dangling-' + missing)
                 src.unlink()
+                os.symlink(str(self.certs / CERT_ID / missing), src)
+                assert_refused('indirect-self-' + missing)
+                src.unlink()
             finally:
                 bak.rename(src)
 
-        # 3. Recorded previous target is a regular file, broken symlink, or self-referencing symlink.
+        # 3. Recorded previous target is a regular file, broken symlink, non-dir parent,
+        # or 1-hop / 2-hop symlink back to certs/<id>.
         not_a_dir = self.root / 'not-a-dir'
         not_a_dir.write_text('x')
         broken_link = self.root / 'broken-link'
         os.symlink(str(self.root / 'absent-dir'), broken_link)
         back_link = self.root / 'back-link'
         os.symlink(str(self.certs / CERT_ID), back_link)
+        hop2_link = self.root / 'hop2-link'
+        os.symlink(str(back_link), hop2_link)
         for label, target in [
             ('regular-file', str(not_a_dir)),
+            ('not-a-dir-parent', str(not_a_dir) + '/../legacy/current'),
             ('broken-symlink', str(broken_link)),
             ('missing-relative', '../absent-legacy'),
             ('self-relative', CERT_ID),
             ('back-symlink', str(back_link)),
+            ('two-hop-back-symlink', str(hop2_link)),
         ]:
             gateway.atomic(switched_file, gateway.encode({
                 'zone': ZONE, 'certificate': CERT_ID, 'previous': target, 'phase': 'active',
             }))
             assert_refused(label)
         gateway.atomic(switched_file, saved_record)
+
+        # 3b. If the legacy pair disappears during nginx reload (even with no active route),
+        # verify_fn fails and rolls back to the switched live certificate and keeps switched.json.
+        moved_reload = self.root / 'moved-during-reload'
+        fx_race = Mock()
+        def move_on_reload():
+            if self.legacy.exists():
+                self.legacy.rename(moved_reload)
+        fx_race.reload.side_effect = move_on_reload
+        try:
+            with self.assertRaisesRegex(gateway.Refused, 'previous certificate target missing'):
+                wildcard.revert(ZONE, state=self.state, certs=self.certs, config=self.config,
+                                route_lock=self.route_lock, effects=fx_race)
+            self.assertEqual(fx_race.reload.call_count, 2)
+            fx_race.set_timer.assert_not_called()
+            self.assertTrue(wildcard.is_active_zone(ZONE, CERT_ID, state=self.state, certs=self.certs))
+            self.assertEqual(os.readlink(self.certs / CERT_ID), str(live_dir / 'current'))
+            self.assertEqual(switched_file.read_bytes(), saved_record)
+        finally:
+            if moved_reload.exists():
+                moved_reload.rename(self.legacy)
 
         # 4. Zone switched when no prior symlink existed (previous: null) also refuses revert.
         second_zone, second_cert = 'fresh.example.com', 'fresh-wildcard.example.com'
@@ -641,17 +671,29 @@ class WildcardTests(unittest.TestCase):
         self.assertTrue(wildcard.is_active_zone(second_zone, second_cert, state=self.state, certs=self.certs))
         self.assertTrue(second_switched.exists())
 
-        # 5. Valid relative previous target with symlinked archive pair (certbot layout) reverts cleanly.
+        # 5. Valid relative previous target through symlink/.. with the same basename as CERT_ID
+        # and symlinked archive files (certbot layout) reverts cleanly via real switch record.
+        alt_root = self.root / 'alt-certs'
+        alt_sub = alt_root / 'sub'
+        alt_sub.mkdir(parents=True)
         archive_dir = self.root / 'archive'
         issue_pair(archive_dir, self.live_ca, self.live_ca_key, days=30)
-        rel_live = self.root / 'rel-live'
-        rel_live.mkdir()
+        alt_target = alt_root / CERT_ID
+        alt_target.mkdir()
         for fname in ('fullchain.pem', 'privkey.pem'):
-            os.symlink(os.path.relpath(archive_dir / fname, rel_live), rel_live / fname)
-        rel_target = os.path.relpath(rel_live, self.certs)
-        gateway.atomic(switched_file, gateway.encode({
-            'zone': ZONE, 'certificate': CERT_ID, 'previous': rel_target, 'phase': 'active',
-        }))
+            os.symlink(os.path.relpath(archive_dir / fname, alt_target), alt_target / fname)
+        os.symlink(str(alt_sub), self.certs / 'linkdir')
+        rel_target = f'linkdir/../{CERT_ID}'
+        # Switch cleanly from rel_target so switched.json is produced by wildcard.switch itself.
+        wildcard.revert(ZONE, state=self.state, certs=self.certs, config=self.config,
+                        route_lock=self.route_lock, effects=Mock())
+        wildcard.atomic_symlink(self.certs / CERT_ID, rel_target)
+        order_fn2, _ = self.fake_order(self.live_ca, self.live_ca_key, days=60)
+        with patch.object(certificates, 'settings', return_value=self.tls_cfg), \
+                patch.object(certificates, 'order', side_effect=order_fn2):
+            wildcard.switch(ZONE, state=self.state, certs=self.certs, config=self.config,
+                            route_lock=self.route_lock, effects=Mock(), ca=self.live_ca, clock=lambda: 1800000020)
+        self.assertEqual(json.loads(switched_file.read_bytes())['previous'], rel_target)
         fx_ok = Mock()
         reverted = wildcard.revert(ZONE, state=self.state, certs=self.certs, config=self.config,
                                    route_lock=self.route_lock, effects=fx_ok)

@@ -140,6 +140,8 @@ def check_paths_preflight():
     for bad, token in [
         ({}, 'tls_lock'),
         ({'tls_lock': '/tmp/bad.lock'}, 'tls_lock'),
+        ({'tls_lock': '/run/ce-edge.lock'}, 'tls_lock'),
+        ({'tls_lock': '/run/ce-preview-edge.lock'}, 'tls_lock'),
         ({'tls_lock': '/run/trial-tls.lock', 'extra': 'x'}, 'unknown key'),
         ({'tls_lock': '/run/trial-tls.lock', 'renewal_timer': 'trial-tls'}, 'renewal_timer'),
     ]:
@@ -552,13 +554,26 @@ def cleanup_services(procs):
         Path(f'/run/{unit}.active').unlink(missing_ok=True)
 
 
+def open_waiting_rpc():
+    proc = subprocess.Popen([RPC, '--caller', 'team'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            pipesize=4096)
+    size = fcntl.fcntl(proc.stdin, fcntl.F_GETPIPE_SZ)
+    assert size < 32768 - 1024
+    proc.stdin.write(b' ' * (size + 1))
+    proc.stdin.flush()
+    return proc
+
+
 def legacy_lock_update():
     gw = LIB / 'gateway.py'
+    paths_file = CONFIG / 'paths.json'
     orig_gw = gw.read_bytes()
+    orig_paths = paths_file.read_bytes()
     old_gw = orig_gw.replace(b'/run/ce-edge.lock', b'/run/ce-preview-edge.lock')
     assert b'/run/ce-preview-edge.lock' in old_gw
     gw.write_bytes(old_gw)
     stale = {}
+    waiting = []
     try:
         OLD_LOCK.unlink(missing_ok=True)
         assert rpc('route.list')['routes'][0]['hostname'] == KEEP
@@ -572,11 +587,26 @@ def legacy_lock_update():
             script(new, 'install', fail=True)
             assert not PENDING.exists()
 
-        # Staging stops stale services while keeping OLD_LOCK intact while old code is active.
+        # Invalid paths.json while a renewal is active: install stages without stopping the service,
+        # and check refuses without stopping the service.
         stale = spawn_stale_services()
+        paths_file.write_text(json.dumps({'tls_lock': '/run/trial-tls.lock', 'renewal_timer': 'bad'}))
+        try:
+            proc_inst = subprocess.run([*PY, new / 'scripts/install.py'], text=True, capture_output=True)
+            assert proc_inst.returncode == 0, proc_inst
+            assert PENDING.exists()
+            assert stale['gateway-wildcard.service'].poll() is None
+            proc_chk = subprocess.run([*PY, new / 'scripts/check.py'], text=True, capture_output=True)
+            assert proc_chk.returncode != 0 and '/etc/ce-edge/paths.json' in proc_chk.stderr, proc_chk
+            assert not PENDING.exists()
+            assert stale['gateway-wildcard.service'].poll() is None
+        finally:
+            paths_file.write_bytes(orig_paths)
+            cleanup_services(stale)
+            stale = {}
+
+        # Staging and checking while old code is active keeps OLD_LOCK intact.
         stage(new)
-        assert_services_stopped(stale)
-        stale = {}
         assert OLD_LOCK.exists()
 
         # Holding the old lock or tls_lock blocks switching on without dropping the checked receipt.
@@ -587,22 +617,95 @@ def legacy_lock_update():
             script(new, 'switch-on', NAME, TARGET, fail=True)
             assert PENDING.exists()
 
-        # switch-on succeeds while holding tls_lock and stops stale services before removing OLD_LOCK.
+        # Interrupt switch-on right after replace gateway.py (before replace rpc.py) while a 0.1.3 RPC
+        # is held in receive(): the waiting RPC is already drained and no fresh RPC can run before undo.
+        delayed_cut = open_waiting_rpc()
+        waiting.append(delayed_cut)
+        interrupt('switch-on', 'replace gateway.py', 'stop')
+        out_cut, _ = delayed_cut.communicate(
+            json.dumps(dict(api_version='ce-edge/v1', op='route.list', params={})).encode(), timeout=10)
+        waiting.remove(delayed_cut)
+        assert delayed_cut.returncode == 0 and json.loads(out_cut)['error'] == 'interrupted', out_cut
+        fresh_cut = subprocess.run([RPC, '--caller', 'team'],
+                                   input=json.dumps(dict(api_version='ce-edge/v1', op='route.list', params={})),
+                                   text=True, capture_output=True)
+        assert fresh_cut.returncode != 0, fresh_cut
+        script(new, 'undo')
+        assert not PENDING.exists() and OLD_LOCK.exists()
+        assert rpc('edge.health', hostname=KEEP)['tested'] is True
+
+        # Package expire.py respects the installed 0.1.3 lock during recovery when OLD_LOCK is held.
+        rollback = STATE / 'rollback.json'
+        req_set = dict(api_version='ce-edge/v1', op='route.preview.set',
+                       params=dict(hostname=NAME, target=TARGET, ttl_hours=1))
+        old_rpc_code = '\n'.join([
+            'import os, sys',
+            'sys.path.insert(0, "/usr/local/lib/ce-edge")',
+            'import gateway, rpc',
+            'orig = gateway.atomic',
+            'def stop_at(path, data):',
+            '    orig(path, data)',
+            '    if path.name == "rollback.json":',
+            '        os._exit(77)',
+            'gateway.atomic = stop_at',
+            'rpc.main()',
+        ])
+        stopped_old = subprocess.run([*PY, '-c', old_rpc_code, '--caller', 'team'],
+                                     input=json.dumps(req_set), text=True)
+        assert stopped_old.returncode == 77 and rollback.exists()
+        saved_rb = rollback.read_bytes()
+        with hold_lock(OLD_LOCK):
+            run(*PY, 'expire.py', cwd=new)
+            assert rollback.exists() and rollback.read_bytes() == saved_rb
+        run(*PY, 'expire.py', cwd=new)
+        assert not rollback.exists()
+
+        # switch-on drains waiting 0.1.3 RPCs (route and health), stops stale services, and retires OLD_LOCK
+        # so finishing stdin on those drained processes cannot recreate OLD_LOCK.
+        stage(new)
+        waiting_route = open_waiting_rpc()
+        waiting_health = open_waiting_rpc()
+        waiting.extend([waiting_route, waiting_health])
         stale = spawn_stale_services()
         script(new, 'switch-on', NAME, TARGET)
         assert_services_stopped(stale)
         stale = {}
         assert not PENDING.exists() and VERIFIED.exists()
         assert LOCK.exists() and not OLD_LOCK.exists()
+        for proc, payload in [
+            (waiting_route, dict(api_version='ce-edge/v1', op='route.list', params={})),
+            (waiting_health, dict(api_version='ce-edge/v1', op='edge.health', params={})),
+        ]:
+            out, _ = proc.communicate(json.dumps(payload).encode(), timeout=10)
+            waiting.remove(proc)
+            assert proc.returncode == 0 and json.loads(out)['error'] == 'interrupted', out
+        assert not OLD_LOCK.exists()
 
         # After the update, runtime operations use only the neutral lock name.
         assert rpc('edge.health', hostname=KEEP)['tested'] is True
         run(*PY, 'expire.py', cwd=new)
         assert not OLD_LOCK.exists()
 
-        # Repeat trial is blocked by tls_lock, succeeds while holding tls_lock itself, and stops stale services.
+        # Repeat trial is blocked by tls_lock or invalid paths.json (without stopping a running renewal),
+        # succeeds while holding tls_lock itself without touching OLD_LOCK, and stops stale services.
         with hold_lock(TLS_LOCK):
             script(new, 'try', NAME, TARGET, fail=True)
+        stale = spawn_stale_services()
+        paths_file.unlink()
+        try:
+            proc_try = subprocess.run([*PY, new / 'scripts/try.py', NAME, TARGET], text=True, capture_output=True)
+            assert proc_try.returncode != 0 and '/etc/ce-edge/paths.json' in proc_try.stderr, proc_try
+            assert stale['gateway-wildcard.service'].poll() is None
+            assert not PENDING.exists() and VERIFIED.exists()
+            proc_undo = subprocess.run([*PY, new / 'scripts/undo.py'], text=True, capture_output=True)
+            assert proc_undo.returncode != 0 and '/etc/ce-edge/paths.json' in proc_undo.stderr, proc_undo
+            assert stale['gateway-wildcard.service'].poll() is None
+            assert VERIFIED.exists()
+        finally:
+            paths_file.write_bytes(orig_paths)
+            cleanup_services(stale)
+            stale = {}
+
         stale = spawn_stale_services()
         script(new, 'try', NAME, TARGET)
         assert_services_stopped(stale)
@@ -623,20 +726,32 @@ def legacy_lock_update():
         with hold_lock(TLS_LOCK):
             script(new, 'undo', fail=True)
 
-        # Undo back to the old-lock gateway stops stale services, keeps OLD_LOCK, and restores working old RPCs.
+        # Undo back to the old-lock gateway drains waiting new RPCs, stops stale services,
+        # keeps OLD_LOCK, and restores working old RPCs.
+        waiting_new = open_waiting_rpc()
+        waiting.append(waiting_new)
         stale = spawn_stale_services()
         script(new, 'undo')
         assert_services_stopped(stale)
         stale = {}
+        out_new, _ = waiting_new.communicate(
+            json.dumps(dict(api_version='ce-edge/v1', op='route.list', params={})).encode(), timeout=10)
+        waiting.remove(waiting_new)
+        assert waiting_new.returncode == 0 and json.loads(out_new)['error'] == 'interrupted', out_new
         assert not VERIFIED.exists() and not PENDING.exists()
         assert OLD_LOCK.exists()
         assert rpc('edge.health', hostname=KEEP)['tested'] is True
     finally:
+        for proc in waiting:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
         cleanup_services(stale)
+        paths_file.write_bytes(orig_paths)
         gw.write_bytes(orig_gw)
         if b'/run/ce-preview-edge.lock' not in orig_gw:
             OLD_LOCK.unlink(missing_ok=True)
-    print('Update and undo serialized across route and TLS locks, stopped stale services, and retired the old lock')
+    print('Update, recovery and undo serialized across route and TLS locks, drained waiting RPCs and stale services, and retired the old lock')
 
 
 empty = state()

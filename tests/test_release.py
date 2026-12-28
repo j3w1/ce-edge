@@ -165,7 +165,14 @@ class Release(unittest.TestCase):
                     patch.object(mod, 'version', return_value='uninstalled'), \
                     patch.object(mod.subprocess, 'run', side_effect=fake_run), \
                     patch('builtins.print'):
-                # Holding tls_lock, old_lock, or new_lock refuses release work and leaves old_lock intact.
+                # Neutral-only undo (no old gateway, no old_lock on disk) never creates old_lock.
+                self.assertFalse(old_lock.exists())
+                mod.main('undo')
+                self.assertFalse(old_lock.exists())
+                self.assertTrue(new_lock.exists())
+                self.assertEqual(stopped, [])
+
+                # Holding tls_lock, old_lock (when present), or new_lock refuses release work.
                 with gateway.locked(tls_lock):
                     with self.assertRaises(BlockingIOError):
                         mod.main('undo')
@@ -183,18 +190,19 @@ class Release(unittest.TestCase):
                 self.assertTrue(old_lock.exists())
                 self.assertEqual(stopped, [])
 
-                # While the active gateway still uses the old lock name, keep old_lock and stop services.
+                # While the active gateway still uses the old lock name, keep old_lock in place.
                 gw_file.write_text(f"LOCK = Path('{old_lock}')\n")
                 gw_file.chmod(0o644)
                 self.assertTrue(mod.active_uses_old_lock())
                 mod.main('undo')
                 self.assertTrue(old_lock.exists())
+
+                # A real systemctl failure (not exit 5 / not loaded) fails closed; exit 5/not loaded is tolerated.
+                mod.stop_services()
                 self.assertEqual(stopped, [
                     ('systemctl', 'stop', 'gateway-expire.service'),
                     ('systemctl', 'stop', 'gateway-wildcard.service'),
                 ])
-
-                # A real systemctl failure (not exit 5 / not loaded) fails closed.
                 with patch.object(mod.subprocess, 'run', return_value=subprocess.CompletedProcess(
                         ('systemctl', 'stop', 'gateway-expire.service'), 1, b'', b'Access denied\n')), \
                         self.assertRaises(subprocess.CalledProcessError):
@@ -218,13 +226,56 @@ class Release(unittest.TestCase):
                 self.assertTrue(old_lock.exists())
                 pending.unlink()
 
-                # Once active gateway uses the new lock and no pending receipt remains, old_lock is removed.
-                stopped.clear()
+                # Once active gateway uses the new lock and no pending receipt remains, stray old_lock is removed.
                 mod.main('undo')
                 self.assertFalse(old_lock.exists())
                 self.assertTrue(new_lock.exists())
                 self.assertTrue(tls_lock.exists())
-                self.assertEqual(stopped, [
-                    ('systemctl', 'stop', 'gateway-expire.service'),
-                    ('systemctl', 'stop', 'gateway-wildcard.service'),
-                ])
+
+                # Missing paths.json allows nonmutating install without stopping services,
+                # but refuses live undo (with 'before') before restoring or stopping services.
+                stopped.clear()
+                paths_file.unlink()
+                with patch.object(mod, 'staged', return_value={'gateway.py': [0o644, 'x']}):
+                    mod.main('install')
+                self.assertTrue(pending.exists())
+                self.assertEqual(stopped, [])
+                self.assertFalse(old_lock.exists())
+                pending.unlink()
+
+                verified.write_text(json.dumps({'id': ['0.1.4', 'a' * 40], 'before': {'files': {'gateway.py': None}}}))
+                verified.chmod(0o644)
+                with patch.object(mod, 'restore') as mock_restore, \
+                        self.assertRaisesRegex(gateway.Refused, 'missing'):
+                    mod.main('undo')
+                mock_restore.assert_not_called()
+                self.assertEqual(stopped, [])
+                verified.unlink()
+
+            # write_files() gates rpc.py first, drains active RPCs, writes gateway.py, and writes rpc.py last.
+            events = []
+            dst = root / 'lib'
+            dst.mkdir()
+            rpc_dst = dst / 'rpc.py'
+            gw_dst = dst / 'gateway.py'
+            rpc_dst.write_text('old rpc\n')
+            gw_dst.write_text('old gw\n')
+            real_replace = os.replace
+
+            def trace_replace(src, target):
+                events.append('replace:' + Path(target).name)
+                return real_replace(src, target)
+
+            def trace_drain(stat_pair):
+                events.append(('drain', not rpc_dst.exists(), gw_dst.read_text().strip()))
+
+            with patch.object(mod, 'FILES', {'gateway.py': gw_dst, 'rpc.py': rpc_dst, 'ce-edge-rpc': root / 'bin-rpc'}), \
+                    patch.object(mod, 'drain_rpcs', side_effect=trace_drain), \
+                    patch.object(mod, 'sync'), \
+                    patch.object(mod.os, 'replace', side_effect=trace_replace):
+                mod.write_files({'gateway.py': [0o644, 'new gw\n'], 'rpc.py': [0o644, 'new rpc\n'], 'ce-edge-rpc': None})
+            self.assertEqual(events, [
+                ('drain', True, 'old gw'),
+                'replace:gateway.py',
+                'replace:rpc.py',
+            ])

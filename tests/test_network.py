@@ -484,12 +484,92 @@ class Network(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         old_name = 'ce-preview-edge'
         checked = [
-            'README.md', 'CONTRACT.md', 'gateway.py', 'certificates.py', 'health.py',
+            'README.md', 'CONTRACT.md', 'certificates.py', 'health.py',
             'rpc.py', 'expire.py', 'door.py', 'wildcard.py',
             'ce-edge', 'ce-edge-rpc', 'ce-edge-wildcard', 'forced',
         ]
         for name in checked:
             self.assertNotIn(old_name, (root / name).read_text(), name)
+
+    def test_tls_lock_rejects_route_locks(self):
+        import json
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        import certificates
+        import gateway
+        import wildcard
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for colliding in ('/run/ce-edge.lock', '/run/ce-preview-edge.lock'):
+                with self.subTest(tls_lock=colliding):
+                    paths = root / 'paths.json'
+                    paths.write_text(json.dumps({'tls_lock': colliding}))
+                    paths.chmod(0o644)
+                    with self.assertRaisesRegex(Refused, r'/etc/ce-edge/paths\.json.*tls_lock'):
+                        gateway.load_paths(config=root)
+                    with self.assertRaisesRegex(Refused, r'/etc/ce-edge/paths\.json.*tls_lock'):
+                        wildcard.tls_lock_path(config=root)
+                    with patch.object(certificates, 'CONFIG', root), \
+                            patch.object(certificates, 'validate_request', return_value=b'csr'), \
+                            patch.object(certificates, 'locked') as lock_call, \
+                            patch.object(certificates, 'order') as order_call:
+                        for check in (True, False):
+                            with self.assertRaisesRegex(Refused, r'/etc/ce-edge/paths\.json.*tls_lock'):
+                                certificates.sign('a.example.com', 'csr', check)
+                        lock_call.assert_not_called()
+                        order_call.assert_not_called()
+
+    def test_package_expire_locks_installed_legacy_lock(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        import expire
+        import gateway
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            new_lock = root / 'ce-edge.lock'
+            old_lock = root / 'ce-preview-edge.lock'
+            installed_gw = root / 'installed-gateway.py'
+            installed_gw.write_text(f"LOCK = Path('{old_lock}')\n")
+            installed_gw.chmod(0o644)
+
+            # installed_lock() ignores non-/run paths unless matching; test direct parsing with real /run paths first.
+            real_old = root / 'real-old-gw.py'
+            real_old.write_text("LOCK = Path('/run/ce-preview-edge.lock')\n")
+            real_old.chmod(0o644)
+            self.assertEqual(expire.installed_lock(real_old), Path('/run/ce-preview-edge.lock'))
+
+            real_new = root / 'real-new-gw.py'
+            real_new.write_text("LOCK = Path('/run/ce-edge.lock')\n")
+            real_new.chmod(0o644)
+            self.assertIsNone(expire.installed_lock(real_new))
+            self.assertIsNone(expire.installed_lock(root / 'missing-gw.py'))
+
+            with patch.object(expire, 'LOCK', new_lock), \
+                    patch.object(expire, 'installed_lock', return_value=old_lock), \
+                    patch.object(expire, 'gateway') as open_edge:
+                # Holding the installed legacy lock prevents package expire.py from racing.
+                with gateway.locked(old_lock):
+                    expire.run()
+                    open_edge.assert_not_called()
+
+                # Once free, package expire.py takes both locks and runs rollback + expire.
+                edge = open_edge.return_value
+                edge.pending.exists.return_value = True
+
+                def assert_both_held():
+                    with self.assertRaises(BlockingIOError), gateway.locked(new_lock):
+                        self.fail('new lock not held')
+                    with self.assertRaises(BlockingIOError), gateway.locked(old_lock):
+                        self.fail('old lock not held')
+
+                edge.rollback.side_effect = assert_both_held
+                expire.run()
+                edge.rollback.assert_called_once_with()
+                edge.expire.assert_called_once_with()
 
 
 class SignatureChecks(unittest.TestCase):
