@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import os
 from pathlib import Path
+import re
 import runpy
 import selectors
 import signal
@@ -398,12 +399,19 @@ def receipt(path):
     return read_json(data) if data else None
 
 
+def gateway_uses_old_lock(data):
+    if data is None:
+        return False
+    pattern = rb"^LOCK\s*=\s*Path\('" + re.escape(str(OLD_LOCK).encode()) + rb"'\)\s*$"
+    return re.search(pattern, data, re.M) is not None
+
+
 def active_uses_old_lock():
     try:
         data = read(FILES['gateway.py'])
     except (OSError, Refused):
         return True
-    return data is not None and str(OLD_LOCK).encode() in data
+    return gateway_uses_old_lock(data)
 
 
 def before_uses_old_lock(before):
@@ -416,7 +424,7 @@ def before_uses_old_lock(before):
     if gw is None:
         return False
     if isinstance(gw, list) and len(gw) == 2 and isinstance(gw[1], str):
-        return str(OLD_LOCK) in gw[1]
+        return gateway_uses_old_lock(gw[1].encode())
     return True
 
 

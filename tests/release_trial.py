@@ -569,8 +569,8 @@ def legacy_lock_update():
     paths_file = CONFIG / 'paths.json'
     orig_gw = gw.read_bytes()
     orig_paths = paths_file.read_bytes()
-    old_gw = orig_gw.replace(b'/run/ce-edge.lock', b'/run/ce-preview-edge.lock')
-    assert b'/run/ce-preview-edge.lock' in old_gw
+    old_gw = orig_gw.replace(b"LOCK = Path('/run/ce-edge.lock')", b"LOCK = Path('/run/ce-preview-edge.lock')")
+    assert b"LOCK = Path('/run/ce-preview-edge.lock')" in old_gw
     gw.write_bytes(old_gw)
     stale = {}
     waiting = []
@@ -749,7 +749,7 @@ def legacy_lock_update():
         cleanup_services(stale)
         paths_file.write_bytes(orig_paths)
         gw.write_bytes(orig_gw)
-        if b'/run/ce-preview-edge.lock' not in orig_gw:
+        if b"LOCK = Path('/run/ce-preview-edge.lock')" not in orig_gw:
             OLD_LOCK.unlink(missing_ok=True)
     print('Update, recovery and undo serialized across route and TLS locks, drained waiting RPCs and stale services, and retired the old lock')
 

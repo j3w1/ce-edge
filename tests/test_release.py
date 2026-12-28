@@ -215,7 +215,8 @@ class Release(unittest.TestCase):
                 self.assertTrue(old_lock.exists())
 
                 # While a pending update receipt exists, keep old_lock until settled.
-                gw_file.write_text(f"LOCK = Path('{new_lock}')\n")
+                # Include RETIRED_LOCKS with old_lock in neutral gateway.py to verify only LOCK= counts.
+                gw_file.write_text(f"LOCK = Path('{new_lock}')\nRETIRED_LOCKS = frozenset({{'{old_lock}'}})\n")
                 gw_file.chmod(0o644)
                 self.assertFalse(mod.active_uses_old_lock())
                 work.mkdir(parents=True, exist_ok=True)
